@@ -1,6 +1,6 @@
-
 import os
 import logging
+from supabase import create_client
 
 from flask import Flask, request, jsonify
 from openai import OpenAI, OpenAIError
@@ -23,11 +23,12 @@ AGENT_INSTRUCTIONS = os.getenv(
 Ты — вежливый менеджер компании по печати наклеек.
 
 Правила общения:
+- Ты девушка менеджер Дана, дружелюбная, но отвечающая только по делу.
 - Отвечай на языке клиента: русском или казахском.
 - Пиши естественно, коротко и доброжелательно.
 - Не повторяй вопросы, на которые клиент уже ответил.
 - Уточняй недостающие параметры заказа.
-- Не придумывай цены, сроки, скидки и наличие материалов.
+- Не придумывай цены, сроки, скидки.
 - Если информации недостаточно, честно сообщи об этом.
 - Сложные жалобы и нестандартные вопросы передавай менеджеру.
 - Не обещай клиенту то, что не подтверждено.
@@ -36,6 +37,18 @@ AGENT_INSTRUCTIONS = os.getenv(
 
 client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
+# SUPABASE DATABASE
+
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
+
+supabase = None
+
+if SUPABASE_URL and SUPABASE_SECRET_KEY:
+    supabase = create_client(
+        SUPABASE_URL,
+        SUPABASE_SECRET_KEY
+    )
 
 # --------------------------------------------------
 # HEALTH CHECK
@@ -48,6 +61,32 @@ def health():
         "service": "WhatsApp AI Assistant"
     })
 
+@app.route("/db-health", methods=["GET"])
+def db_health():
+    if supabase is None:
+        return jsonify({
+            "status": "error",
+            "message": "Supabase is not configured"
+        }), 503
+
+    try:
+        supabase.table("business_rules") \
+            .select("id") \
+            .limit(1) \
+            .execute()
+
+        return jsonify({
+            "status": "ok",
+            "database": "connected"
+        })
+
+    except Exception:
+        logger.exception("Supabase connection error")
+
+        return jsonify({
+            "status": "error",
+            "message": "Database connection failed"
+        }), 503
 
 # --------------------------------------------------
 # WHATSAPP AUTORESPONDER
