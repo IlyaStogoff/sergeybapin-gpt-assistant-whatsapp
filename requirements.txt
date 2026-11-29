@@ -1,4 +1,6 @@
-flask
-openai
+
+flask>=3.0,<4
+openai>=2.0,<3
 requests
 openpyxl
+gunicorn>=22,<24
