@@ -113,7 +113,8 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
             data=body,
             headers={
                 "Content-Type": "application/json",
-                "x-api-secret": EXCEL_API_SECRET
+                "x-api-secret": EXCEL_API_SECRET,
+                "User-Agent": "StickerFood-Excel-API/1.0"
             },
             method="POST"
         )
