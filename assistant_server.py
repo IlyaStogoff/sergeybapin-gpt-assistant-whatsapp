@@ -1,7 +1,11 @@
-import os
-import logging
-from supabase import create_client
 
+import os
+import json
+import logging
+import urllib.request
+import urllib.error
+
+from supabase import create_client
 from flask import Flask, request, jsonify
 from openai import OpenAI, OpenAIError
 
@@ -17,27 +21,49 @@ app = Flask(__name__)
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
 
+EXCEL_API_URL = os.getenv("EXCEL_API_URL")
+EXCEL_API_SECRET = os.getenv("EXCEL_API_SECRET")
+
 AGENT_INSTRUCTIONS = os.getenv(
     "AGENT_INSTRUCTIONS",
     """
 Ты — вежливый менеджер компании по печати наклеек.
 
 Правила общения:
-- Ты девушка менеджер Дана, дружелюбная, но отвечающая только по делу.
+- Ты девушка менеджер Дана, дружелюбная, но отвечающая по делу.
 - Отвечай на языке клиента: русском или казахском.
 - Пиши естественно, коротко и доброжелательно.
 - Не повторяй вопросы, на которые клиент уже ответил.
 - Уточняй недостающие параметры заказа.
-- Не придумывай цены, сроки, скидки.
+- Не придумывай цены, сроки и скидки.
 - Если информации недостаточно, честно сообщи об этом.
 - Сложные жалобы и нестандартные вопросы передавай менеджеру.
 - Не обещай клиенту то, что не подтверждено.
 """
 )
 
+CALCULATOR_INSTRUCTIONS = """
+РАСЧЁТ СТОИМОСТИ НАКЛЕЕК:
+
+- Когда клиент спрашивает цену, стоимость или хочет оформить заказ, используй Excel-калькулятор.
+- Для расчёта необходимы ширина, высота в сантиметрах и общий тираж.
+- Если размер или тираж неизвестен, сначала уточни недостающие данные.
+- Если клиент не указал тип клиента, используй customerType = client.
+- Если клиент указал партнёрский тип, используй customerType = partner.
+- Не вызывай калькулятор с выдуманными параметрами.
+- Используй только результат Excel API.
+- Не изменяй и не округляй полученную стоимость самостоятельно.
+- Учитывай минимальный тираж, возвращённый калькулятором.
+- Если калькулятор вернул ошибку, не называй цену. Сообщи, что сейчас не получается рассчитать стоимость.
+- Не показывай клиенту технические данные, секретные ключи и JSON.
+- После получения расчёта сообщи клиенту стоимость понятным языком.
+"""
+
 client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
+# --------------------------------------------------
 # SUPABASE DATABASE
+# --------------------------------------------------
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
@@ -51,6 +77,204 @@ if SUPABASE_URL and SUPABASE_SECRET_KEY:
     )
 
 # --------------------------------------------------
+# EXCEL PRICE CALCULATOR
+# --------------------------------------------------
+
+def calculate_sticker_price(width, height, quantity, customerType="client"):
+
+    if not EXCEL_API_URL or not EXCEL_API_SECRET:
+        return {
+            "success": False,
+            "error": "Excel API is not configured"
+        }
+
+    try:
+        width = float(width)
+        height = float(height)
+        quantity = int(quantity)
+
+        if width <= 0 or height <= 0 or quantity <= 0:
+            raise ValueError("Invalid calculation parameters")
+
+        if customerType not in ("client", "partner"):
+            raise ValueError("Invalid customer type")
+
+        payload = {
+            "customerType": customerType,
+            "width": width,
+            "height": height,
+            "quantity": quantity
+        }
+
+        body = json.dumps(payload).encode("utf-8")
+
+        req = urllib.request.Request(
+            EXCEL_API_URL,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "x-api-secret": EXCEL_API_SECRET
+            },
+            method="POST"
+        )
+
+        with urllib.request.urlopen(req, timeout=30) as response:
+            result = json.loads(response.read().decode("utf-8"))
+
+        logger.info(
+            "Excel calculation completed: %sx%s, quantity=%s",
+            width, height, quantity
+        )
+
+        return {
+            "success": True,
+            "calculation": result
+        }
+
+    except urllib.error.HTTPError as e:
+        logger.error("Excel API HTTP error: %s", e.code)
+
+        return {
+            "success": False,
+            "error": "Excel API returned an HTTP error"
+        }
+
+    except urllib.error.URLError:
+        logger.exception("Excel API connection error")
+
+        return {
+            "success": False,
+            "error": "Excel API connection failed"
+        }
+
+    except Exception:
+        logger.exception("Excel calculation error")
+
+        return {
+            "success": False,
+            "error": "Excel calculation failed"
+        }
+
+
+# --------------------------------------------------
+# OPENAI FUNCTION CALLING
+# --------------------------------------------------
+
+TOOLS = [
+    {
+        "type": "function",
+        "name": "calculate_sticker_price",
+        "description": (
+            "Рассчитывает реальную стоимость печати наклеек "
+            "через Excel API. Вызывай, когда известны размер "
+            "и общий тираж."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "width": {
+                    "type": "number",
+                    "description": "Ширина наклейки в сантиметрах"
+                },
+                "height": {
+                    "type": "number",
+                    "description": "Высота наклейки в сантиметрах"
+                },
+                "quantity": {
+                    "type": "integer",
+                    "description": "Общий тираж наклеек"
+                },
+                "customerType": {
+                    "type": "string",
+                    "enum": ["client", "partner"],
+                    "description": "Тип клиента"
+                }
+            },
+            "required": [
+                "width",
+                "height",
+                "quantity",
+                "customerType"
+            ],
+            "additionalProperties": False
+        },
+        "strict": True
+    }
+]
+
+
+def run_agent(user_message):
+
+    response = client.responses.create(
+        model=OPENAI_MODEL,
+        instructions=(
+            AGENT_INSTRUCTIONS
+            + "\n\n"
+            + CALCULATOR_INSTRUCTIONS
+        ),
+        input=user_message,
+        tools=TOOLS,
+        max_output_tokens=700
+    )
+
+    # Разрешаем несколько последовательных вызовов инструментов.
+    for _ in range(3):
+
+        function_calls = [
+            item for item in response.output
+            if item.type == "function_call"
+        ]
+
+        if not function_calls:
+            break
+
+        tool_outputs = []
+
+        for item in function_calls:
+
+            if item.name == "calculate_sticker_price":
+
+                arguments = json.loads(item.arguments)
+
+                result = calculate_sticker_price(
+                    width=arguments["width"],
+                    height=arguments["height"],
+                    quantity=arguments["quantity"],
+                    customerType=arguments["customerType"]
+                )
+
+            else:
+                result = {
+                    "success": False,
+                    "error": "Unknown function"
+                }
+
+            tool_outputs.append({
+                "type": "function_call_output",
+                "call_id": item.call_id,
+                "output": json.dumps(
+                    result,
+                    ensure_ascii=False
+                )
+            })
+
+        response = client.responses.create(
+            model=OPENAI_MODEL,
+            instructions=(
+                AGENT_INSTRUCTIONS
+                + "\n\n"
+                + CALCULATOR_INSTRUCTIONS
+            ),
+            previous_response_id=response.id,
+            input=tool_outputs,
+            tools=TOOLS,
+            max_output_tokens=700
+        )
+
+    return response.output_text.strip()
+
+
+# --------------------------------------------------
 # HEALTH CHECK
 # --------------------------------------------------
 
@@ -61,8 +285,14 @@ def health():
         "service": "WhatsApp AI Assistant"
     })
 
+
+# --------------------------------------------------
+# DATABASE HEALTH CHECK
+# --------------------------------------------------
+
 @app.route("/db-health", methods=["GET"])
 def db_health():
+
     if supabase is None:
         return jsonify({
             "status": "error",
@@ -88,6 +318,7 @@ def db_health():
             "message": "Database connection failed"
         }), 503
 
+
 # --------------------------------------------------
 # WHATSAPP AUTORESPONDER
 # --------------------------------------------------
@@ -97,6 +328,7 @@ def handle_whatsapp():
 
     if client is None:
         logger.error("OPENAI_API_KEY is not configured")
+
         return jsonify({
             "replies": [{
                 "message": "Сервис временно недоступен. Попробуйте позже."
@@ -131,17 +363,13 @@ def handle_whatsapp():
         }), 400
 
     try:
-        response = client.responses.create(
-            model=OPENAI_MODEL,
-            instructions=AGENT_INSTRUCTIONS,
-            input=user_message.strip(),
-            max_output_tokens=700
-        )
-
-        answer = response.output_text.strip()
+        answer = run_agent(user_message.strip())
 
         if not answer:
-            answer = "Извините, не удалось сформировать ответ. Попробуйте повторить вопрос."
+            answer = (
+                "Извините, не удалось сформировать ответ. "
+                "Попробуйте повторить вопрос."
+            )
 
         logger.info("Successfully generated assistant response")
 
@@ -156,7 +384,10 @@ def handle_whatsapp():
 
         return jsonify({
             "replies": [{
-                "message": "Извините, возникла временная техническая проблема. Попробуйте немного позже."
+                "message": (
+                    "Извините, возникла временная техническая "
+                    "проблема. Попробуйте немного позже."
+                )
             }]
         }), 502
 
