@@ -66,6 +66,13 @@ CALCULATOR_INSTRUCTIONS = """
 - Если клиент указал конкретный тираж, дополнительно выделяй его строку.
 - Указывай размер наклейки и валюту (тенге).
 - В конце кратко предложи оформить заказ.
+- Если клиент спрашивает цену только по размеру, не уточняй тираж. Сразу вызывай калькулятор для получения полного прайса.
+- В таком случае передавай quantity = null.
+- Показывай все ценовые уровни из tiers.
+- В прайсе используй только две колонки: тираж и цена за одну наклейку.
+- Не показывай колонку «Итого» в полном прайсе.
+- Оформляй прайс в моноширинном блоке с ровными колонками.
+- Если клиент указал конкретный тираж, дополнительно сообщай стоимость этого заказа отдельно.
 """
 
 client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
@@ -89,6 +96,7 @@ if SUPABASE_URL and SUPABASE_SECRET_KEY:
 # EXCEL PRICE CALCULATOR
 # --------------------------------------------------
 
+
 def calculate_sticker_price(width, height, quantity, customerType="client"):
 
     if not EXCEL_API_URL or not EXCEL_API_SECRET:
@@ -100,9 +108,13 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
     try:
         width = float(width)
         height = float(height)
-        quantity = int(quantity)
 
-        if width <= 0 or height <= 0 or quantity <= 0:
+        # Если клиент не указал тираж,
+        # используем технический запрос для получения полного прайса.
+        full_price_list = quantity is None
+        api_quantity = 1 if full_price_list else int(quantity)
+
+        if width <= 0 or height <= 0 or api_quantity <= 0:
             raise ValueError("Invalid calculation parameters")
 
         if customerType not in ("client", "partner"):
@@ -112,7 +124,7 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
             "customerType": customerType,
             "width": width,
             "height": height,
-            "quantity": quantity
+            "quantity": api_quantity
         }
 
         body = json.dumps(payload).encode("utf-8")
@@ -132,12 +144,13 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
             result = json.loads(response.read().decode("utf-8"))
 
         logger.info(
-            "Excel calculation completed: %sx%s, quantity=%s",
-            width, height, quantity
+            "Excel calculation completed: %sx%s, quantity=%s, full_price_list=%s",
+            width, height, api_quantity, full_price_list
         )
 
         return {
             "success": True,
+            "full_price_list": full_price_list,
             "calculation": result
         }
 
@@ -153,6 +166,14 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
         return {
             "success": False,
             "error": "Excel API returned an HTTP error"
+        }
+
+    except urllib.error.URLError:
+        logger.exception("Excel API connection error")
+
+        return {
+            "success": False,
+            "error": "Excel API connection failed"
         }
 
     except Exception:
@@ -189,8 +210,8 @@ TOOLS = [
                     "description": "Высота наклейки в сантиметрах"
                 },
                 "quantity": {
-                    "type": "integer",
-                    "description": "Общий тираж наклеек"
+                    "type": ["integer", "null"],
+                    "description": "Тираж наклеек. Если клиент спрашивает полный прайс без конкретного тиража, передай null."
                 },
                 "customerType": {
                     "type": "string",
