@@ -132,7 +132,13 @@ def calculate_sticker_price(width, height, quantity, customerType="client"):
         }
 
     except urllib.error.HTTPError as e:
-        logger.error("Excel API HTTP error: %s", e.code)
+        error_body = e.read().decode("utf-8", errors="replace")
+
+        logger.error(
+            "Excel API HTTP error: %s, response: %s",
+            e.code,
+            error_body[:1000]
+        )
 
         return {
             "success": False,
