@@ -384,7 +384,7 @@ def handle_whatsapp():
             }]
         }), 400
 
-    def mask_id(value):
+def mask_id(value):
     if value is None:
         return None
 
