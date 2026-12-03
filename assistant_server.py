@@ -248,6 +248,142 @@ def load_customer_memory(customer_id):
     ]
 
 
+def suggest_customer_memories(customer_id, history, current_message):
+    """
+    Извлекает только явно сообщённые клиентом долговременные сведения
+    и сохраняет их как предложения со статусом pending.
+    """
+    if supabase is None or client is None:
+        return 0
+
+    user_messages = [
+        str(item.get("content", "")).strip()
+        for item in (history or [])
+        if item.get("role") == "user" and str(item.get("content", "")).strip()
+    ]
+    current_message = str(current_message or "").strip()
+    if current_message:
+        user_messages.append(current_message)
+
+    # Не запускаем отдельный анализ на пустом или слишком коротком контексте.
+    user_messages = user_messages[-12:]
+    if not user_messages:
+        return 0
+
+    transcript = "\\n".join(f"- {message}" for message in user_messages)
+
+    extraction = client.responses.create(
+        model=OPENAI_MODEL,
+        instructions=(
+            "Ты извлекаешь долговременные сведения о клиенте компании по печати наклеек. "
+            "Верни только валидный JSON без Markdown в формате "
+            '{"facts":[{"category":"...","fact":"...","source_message":"..."}]}. '
+            "Сохраняй только явно сказанные самим клиентом устойчивые предпочтения, "
+            "повторяющиеся привычки или постоянные договорённости: язык общения, "
+            "предпочтительный способ получения заказа, типичные параметры/вид продукции, "
+            "постоянные требования к заказам или согласованные условия. "
+            "Не сохраняй разовые вопросы, разовые размеры/тиражи, текущие адреса доставки, "
+            "временные обстоятельства, предположения и сведения из реплик ассистента. "
+            "Не выводи факт из одного случайного заказа, если клиент не обозначил его как "
+            "обычное или постоянное предпочтение. Если подходящих фактов нет, верни "
+            "Если подходящих фактов нет, верни JSON с пустым массивом facts. "
+            "Категории делай короткими и понятными, например "
+            "preferred_language, delivery_preference, product_preference, "
+            "order_preference, payment_terms, other. "
+            "source_message должен быть точной или близкой к точной цитатой сообщения клиента."
+        ),
+        input=transcript,
+        max_output_tokens=350
+    )
+
+    raw = (extraction.output_text or "").strip()
+    if not raw:
+        return 0
+
+    # Поддерживаем JSON, даже если модель случайно обернула его в code fence.
+    if raw.startswith("```"):
+        raw = raw.split("\\n", 1)[-1]
+        if raw.endswith("```"):
+            raw = raw[:-3].strip()
+
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        logger.warning("Customer memory extraction returned invalid JSON")
+        return 0
+
+    facts = parsed.get("facts", []) if isinstance(parsed, dict) else []
+    if not isinstance(facts, list) or not facts:
+        return 0
+
+    existing_memory = (
+        supabase.table("customer_memory")
+        .select("category, fact")
+        .eq("customer_id", customer_id)
+        .eq("active", True)
+        .limit(100)
+        .execute()
+    )
+    existing_suggestions = (
+        supabase.table("memory_suggestions")
+        .select("category, suggested_fact")
+        .eq("customer_id", customer_id)
+        .eq("status", "pending")
+        .limit(100)
+        .execute()
+    )
+
+    known = set()
+    for item in (existing_memory.data or []):
+        known.add((
+            str(item.get("category") or "").strip().lower(),
+            str(item.get("fact") or "").strip().lower()
+        ))
+    for item in (existing_suggestions.data or []):
+        known.add((
+            str(item.get("category") or "").strip().lower(),
+            str(item.get("suggested_fact") or "").strip().lower()
+        ))
+
+    inserted = 0
+    for item in facts[:5]:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category") or "other").strip()[:80]
+        fact = str(item.get("fact") or "").strip()[:1000]
+        source_message = str(item.get("source_message") or "").strip()[:2000]
+
+        if not fact or not source_message:
+            continue
+
+        # Источник должен буквально присутствовать в сообщении клиента.
+        if not any(source_message in message for message in user_messages):
+            continue
+
+        key = (category.lower(), fact.lower())
+        if key in known:
+            continue
+
+        supabase.table("memory_suggestions").insert({
+            "customer_id": customer_id,
+            "category": category,
+            "suggested_fact": fact,
+            "source_message": source_message,
+            "status": "pending"
+        }).execute()
+
+        known.add(key)
+        inserted += 1
+
+    if inserted:
+        logger.info(
+            "Customer memory suggestions created: customer_id=%s, count=%s",
+            mask_id(customer_id),
+            inserted
+        )
+    return inserted
+
+
 # --------------------------------------------------
 # EXCEL PRICE CALCULATOR
 # --------------------------------------------------
@@ -574,6 +710,20 @@ def handle_whatsapp():
             )
 
         save_conversation_message(conversation_id, "outbound", answer)
+
+        try:
+            suggestions_count = suggest_customer_memories(
+                customer_id,
+                history=history,
+                current_message=user_message
+            )
+            logger.info(
+                "Customer memory analysis completed: suggestions=%s",
+                suggestions_count
+            )
+        except Exception:
+            # Ошибка анализа памяти не должна мешать ответу клиенту.
+            logger.exception("Customer memory suggestion error")
 
         logger.info(
             "WhatsApp response generated and conversation saved: "
