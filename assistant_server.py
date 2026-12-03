@@ -3,6 +3,7 @@ import json
 import logging
 import urllib.request
 import urllib.error
+from datetime import datetime, timezone
 
 from supabase import create_client
 from flask import Flask, request, jsonify
@@ -166,6 +167,87 @@ def get_or_create_customer(query):
 
     return result.data[0]["id"]
 
+
+def get_or_create_conversation(customer_id):
+    if supabase is None:
+        raise RuntimeError("Supabase is not configured")
+    result = (
+        supabase.table("conversations")
+        .select("id")
+        .eq("customer_id", customer_id)
+        .eq("status", "active")
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    if result.data:
+        return result.data[0]["id"]
+
+    now = datetime.now(timezone.utc).isoformat()
+    created = supabase.table("conversations").insert({
+        "customer_id": customer_id,
+        "status": "active",
+        "last_message_at": now
+    }).execute()
+    if not created.data:
+        raise RuntimeError("Failed to create conversation")
+    return created.data[0]["id"]
+
+
+def load_conversation_history(conversation_id, limit=12):
+    result = (
+        supabase.table("conversation_history")
+        .select("direction, message_text")
+        .eq("conversation_id", conversation_id)
+        .order("created_at", desc=True)
+        .limit(limit)
+        .execute()
+    )
+    messages = []
+    for item in reversed(result.data or []):
+        direction = str(item.get("direction") or "").lower()
+        if direction in ("inbound", "incoming", "in", "user"):
+            role = "user"
+        elif direction in ("outbound", "outgoing", "out", "assistant"):
+            role = "assistant"
+        else:
+            continue
+        content = str(item.get("message_text") or "").strip()
+        if content:
+            messages.append({"role": role, "content": content})
+    return messages
+
+
+def save_conversation_message(conversation_id, direction, message_text):
+    now = datetime.now(timezone.utc).isoformat()
+    supabase.table("conversation_history").insert({
+        "conversation_id": conversation_id,
+        "direction": direction,
+        "message_type": "text",
+        "message_text": message_text
+    }).execute()
+    supabase.table("conversations").update({
+        "last_message_at": now
+    }).eq("id", conversation_id).execute()
+
+
+def load_customer_memory(customer_id):
+    result = (
+        supabase.table("customer_memory")
+        .select("category, fact")
+        .eq("customer_id", customer_id)
+        .eq("active", True)
+        .order("confirmed_at", desc=True)
+        .limit(30)
+        .execute()
+    )
+    return [
+        {"category": item.get("category"), "fact": item.get("fact")}
+        for item in (result.data or [])
+        if item.get("fact")
+    ]
+
+
 # --------------------------------------------------
 # EXCEL PRICE CALCULATOR
 # --------------------------------------------------
@@ -306,68 +388,63 @@ TOOLS = [
 ]
 
 
-def run_agent(user_message):
+def run_agent(user_message, history=None, customer_memory=None):
+    history = history or []
+    customer_memory = customer_memory or []
+
+    instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
+    if customer_memory:
+        memory_lines = [
+            f"- {item.get('category') or 'Примечание'}: {item['fact']}"
+            for item in customer_memory
+        ]
+        instructions += (
+            "\n\nПОДТВЕРЖДЁННАЯ ИНФОРМАЦИЯ О КЛИЕНТЕ "
+            "(используй только уместные факты, не додумывай):\\n"
+            + "\n".join(memory_lines)
+        )
+
+    conversation_input = list(history)
+    conversation_input.append({"role": "user", "content": user_message})
 
     response = client.responses.create(
         model=OPENAI_MODEL,
-        instructions=(
-            AGENT_INSTRUCTIONS
-            + "\n\n"
-            + CALCULATOR_INSTRUCTIONS
-        ),
-        input=user_message,
+        instructions=instructions,
+        input=conversation_input,
         tools=TOOLS,
         max_output_tokens=700
     )
 
-    # Разрешаем несколько последовательных вызовов инструментов.
     for _ in range(3):
-
         function_calls = [
             item for item in response.output
             if item.type == "function_call"
         ]
-
         if not function_calls:
             break
 
         tool_outputs = []
-
         for item in function_calls:
-
             if item.name == "calculate_sticker_price":
-
                 arguments = json.loads(item.arguments)
-
                 result = calculate_sticker_price(
                     width=arguments["width"],
                     height=arguments["height"],
                     quantity=arguments["quantity"],
                     customerType=arguments["customerType"]
                 )
-
             else:
-                result = {
-                    "success": False,
-                    "error": "Unknown function"
-                }
+                result = {"success": False, "error": "Unknown function"}
 
             tool_outputs.append({
                 "type": "function_call_output",
                 "call_id": item.call_id,
-                "output": json.dumps(
-                    result,
-                    ensure_ascii=False
-                )
+                "output": json.dumps(result, ensure_ascii=False)
             })
 
         response = client.responses.create(
             model=OPENAI_MODEL,
-            instructions=(
-                AGENT_INSTRUCTIONS
-                + "\n\n"
-                + CALCULATOR_INSTRUCTIONS
-            ),
+            instructions=instructions,
             previous_response_id=response.id,
             input=tool_outputs,
             tools=TOOLS,
@@ -440,37 +517,22 @@ def mask_id(value):
 
 @app.route("/whatsapp", methods=["POST"])
 def handle_whatsapp():
-
     if client is None:
         logger.error("OPENAI_API_KEY is not configured")
-
         return jsonify({
-            "replies": [{
-                "message": "Сервис временно недоступен. Попробуйте позже."
-            }]
+            "replies": [{"message": "Сервис временно недоступен. Попробуйте позже."}]
         }), 503
 
     data = request.get_json(silent=True)
-
     if not isinstance(data, dict):
-        return jsonify({
-            "replies": [{
-                "message": "⚠️ Некорректный запрос"
-            }]
-        }), 400
+        return jsonify({"replies": [{"message": "⚠️ Некорректный запрос"}]}), 400
 
     query = data.get("query")
-
     if not isinstance(query, dict):
-        return jsonify({
-            "replies": [{
-                "message": "⚠️ Сообщение не получено"
-            }]
-        }), 400
+        return jsonify({"replies": [{"message": "⚠️ Сообщение не получено"}]}), 400
 
     sender = query.get("sender")
     chat_id = query.get("chatId")
-
     logger.info(
         "WhatsApp identity: sender_type=%s, sender_length=%s, "
         "chatId_type=%s, chatId_length=%s, isGroup=%s",
@@ -482,48 +544,47 @@ def handle_whatsapp():
     )
 
     user_message = query.get("message")
-
     if not isinstance(user_message, str) or not user_message.strip():
-        return jsonify({
-            "replies": [{
-                "message": "⚠️ Сообщение не получено"
-            }]
-        }), 400
+        return jsonify({"replies": [{"message": "⚠️ Сообщение не получено"}]}), 400
 
-        if query.get("isGroup"):
+    if query.get("isGroup"):
         return jsonify({
-            "replies": [{
-                "message": "Групповые чаты пока не поддерживаются."
-            }]
+            "replies": [{"message": "Групповые чаты пока не поддерживаются."}]
         })
 
-        try:
-            customer_id = get_or_create_customer(query)
+    user_message = user_message.strip()
 
-            logger.info(
-                "WhatsApp customer identified: customer_id=%s",
-                customer_id
-            )
+    try:
+        customer_id = get_or_create_customer(query)
+        conversation_id = get_or_create_conversation(customer_id)
+        history = load_conversation_history(conversation_id)
+        customer_memory = load_customer_memory(customer_id)
 
-            answer = run_agent(user_message.strip())
+        save_conversation_message(conversation_id, "inbound", user_message)
 
+        answer = run_agent(
+            user_message,
+            history=history,
+            customer_memory=customer_memory
+        )
         if not answer:
             answer = (
                 "Извините, не удалось сформировать ответ. "
                 "Попробуйте повторить вопрос."
             )
 
-        logger.info("Successfully generated assistant response")
+        save_conversation_message(conversation_id, "outbound", answer)
 
-        return jsonify({
-            "replies": [{
-                "message": answer
-            }]
-        })
+        logger.info(
+            "WhatsApp response generated and conversation saved: "
+            "customer_id=%s, conversation_id=%s",
+            mask_id(customer_id),
+            mask_id(conversation_id)
+        )
+        return jsonify({"replies": [{"message": answer}]})
 
     except OpenAIError:
         logger.exception("OpenAI API error")
-
         return jsonify({
             "replies": [{
                 "message": (
@@ -535,11 +596,8 @@ def handle_whatsapp():
 
     except Exception:
         logger.exception("Unexpected application error")
-
         return jsonify({
-            "replies": [{
-                "message": "Извините, произошла техническая ошибка."
-            }]
+            "replies": [{"message": "Извините, произошла техническая ошибка."}]
         }), 500
 
 
