@@ -350,6 +350,18 @@ def db_health():
         }), 503
 
 
+def mask_id(value):
+    if value is None:
+        return None
+
+    value = str(value)
+
+    if len(value) <= 4:
+        return "****"
+
+    return "*" * (len(value) - 4) + value[-4:]
+
+
 # --------------------------------------------------
 # WHATSAPP AUTORESPONDER
 # --------------------------------------------------
@@ -383,17 +395,6 @@ def handle_whatsapp():
                 "message": "⚠️ Сообщение не получено"
             }]
         }), 400
-
-def mask_id(value):
-    if value is None:
-        return None
-
-    value = str(value)
-
-    if len(value) <= 4:
-        return "****"
-
-    return "*" * (len(value) - 4) + value[-4:]
 
     logger.info(
         "WhatsApp identity: sender=%s, chatId=%s, isGroup=%s",
