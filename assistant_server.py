@@ -418,11 +418,6 @@ def handle_whatsapp():
             }]
         }), 400
 
-    logger.info(
-        "Sender value: %s",
-        query.get("sender")
-    )
-
     try:
         answer = run_agent(user_message.strip())
 
