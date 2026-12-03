@@ -396,10 +396,16 @@ def handle_whatsapp():
             }]
         }), 400
 
+    sender = query.get("sender")
+    chat_id = query.get("chatId")
+
     logger.info(
-        "WhatsApp identity: sender=%s, chatId=%s, isGroup=%s",
-        mask_id(query.get("sender")),
-        mask_id(query.get("chatId")),
+        "WhatsApp identity: sender_type=%s, sender_length=%s, "
+        "chatId_type=%s, chatId_length=%s, isGroup=%s",
+        type(sender).__name__,
+        len(str(sender)) if sender is not None else None,
+        type(chat_id).__name__,
+        len(str(chat_id)) if chat_id is not None else None,
         query.get("isGroup")
     )
 
