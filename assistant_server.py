@@ -490,8 +490,22 @@ def handle_whatsapp():
             }]
         }), 400
 
-    try:
-        answer = run_agent(user_message.strip())
+        if query.get("isGroup"):
+        return jsonify({
+            "replies": [{
+                "message": "Групповые чаты пока не поддерживаются."
+            }]
+        })
+
+        try:
+            customer_id = get_or_create_customer(query)
+
+            logger.info(
+                "WhatsApp customer identified: customer_id=%s",
+                customer_id
+            )
+
+            answer = run_agent(user_message.strip())
 
         if not answer:
             answer = (
