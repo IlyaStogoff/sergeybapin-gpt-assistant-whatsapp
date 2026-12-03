@@ -384,10 +384,22 @@ def handle_whatsapp():
             }]
         }), 400
 
+    def mask_id(value):
+    if value is None:
+        return None
+
+    value = str(value)
+
+    if len(value) <= 4:
+        return "****"
+
+    return "*" * (len(value) - 4) + value[-4:]
+
     logger.info(
-        "Incoming webhook fields: top-level=%s, query=%s",
-        list(data.keys()),
-        list(query.keys())
+        "WhatsApp identity: sender=%s, chatId=%s, isGroup=%s",
+        mask_id(query.get("sender")),
+        mask_id(query.get("chatId")),
+        query.get("isGroup")
     )
 
     user_message = query.get("message")
