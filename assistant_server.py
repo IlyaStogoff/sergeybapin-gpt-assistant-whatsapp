@@ -3,6 +3,7 @@ import json
 import logging
 import urllib.request
 import urllib.error
+import threading
 from datetime import datetime, timezone
 
 from supabase import create_client
@@ -248,12 +249,14 @@ def load_customer_memory(customer_id):
     ]
 
 
-def suggest_customer_memories(customer_id, history, current_message):
+def suggest_customer_memories(customer_id, history, current_message, db_client=None, openai_client=None):
     """
     Извлекает только явно сообщённые клиентом долговременные сведения
     и сохраняет их как предложения со статусом pending.
     """
-    if supabase is None or client is None:
+    db = db_client or supabase
+    ai_client = openai_client or client
+    if db is None or ai_client is None:
         return 0
 
     user_messages = [
@@ -272,7 +275,7 @@ def suggest_customer_memories(customer_id, history, current_message):
 
     transcript = "\\n".join(f"- {message}" for message in user_messages)
 
-    extraction = client.responses.create(
+    extraction = ai_client.responses.create(
         model=OPENAI_MODEL,
         instructions=(
             "Ты извлекаешь долговременные сведения о клиенте компании по печати наклеек. "
@@ -317,7 +320,7 @@ def suggest_customer_memories(customer_id, history, current_message):
         return 0
 
     existing_memory = (
-        supabase.table("customer_memory")
+        db.table("customer_memory")
         .select("category, fact")
         .eq("customer_id", customer_id)
         .eq("active", True)
@@ -325,7 +328,7 @@ def suggest_customer_memories(customer_id, history, current_message):
         .execute()
     )
     existing_suggestions = (
-        supabase.table("memory_suggestions")
+        db.table("memory_suggestions")
         .select("category, suggested_fact")
         .eq("customer_id", customer_id)
         .eq("status", "pending")
@@ -364,7 +367,7 @@ def suggest_customer_memories(customer_id, history, current_message):
         if key in known:
             continue
 
-        supabase.table("memory_suggestions").insert({
+        db.table("memory_suggestions").insert({
             "customer_id": customer_id,
             "category": category,
             "suggested_fact": fact,
@@ -382,6 +385,33 @@ def suggest_customer_memories(customer_id, history, current_message):
             inserted
         )
     return inserted
+
+
+def analyze_customer_memory_in_background(customer_id, history, current_message):
+    """Выполняет анализ памяти отдельно от HTTP-ответа WhatsApp."""
+    try:
+        # Отдельные клиенты для фонового потока, чтобы не делить HTTP-сессии
+        # основного запроса между потоками.
+        db_client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+        openai_client = OpenAI(api_key=OPENAI_API_KEY)
+
+        suggestions_count = suggest_customer_memories(
+            customer_id,
+            history=history,
+            current_message=current_message,
+            db_client=db_client,
+            openai_client=openai_client,
+        )
+        logger.info(
+            "Background customer memory analysis completed: customer_id=%s, suggestions=%s",
+            mask_id(customer_id),
+            suggestions_count,
+        )
+    except Exception:
+        logger.exception(
+            "Background customer memory analysis failed: customer_id=%s",
+            mask_id(customer_id),
+        )
 
 
 # --------------------------------------------------
@@ -711,19 +741,15 @@ def handle_whatsapp():
 
         save_conversation_message(conversation_id, "outbound", answer)
 
-        try:
-            suggestions_count = suggest_customer_memories(
-                customer_id,
-                history=history,
-                current_message=user_message
-            )
-            logger.info(
-                "Customer memory analysis completed: suggestions=%s",
-                suggestions_count
-            )
-        except Exception:
-            # Ошибка анализа памяти не должна мешать ответу клиенту.
-            logger.exception("Customer memory suggestion error")
+        # Анализ памяти запускаем в отдельном потоке, чтобы не задерживать
+        # HTTP-ответ AutoResponder. Ответ клиенту не ждёт второго запроса OpenAI.
+        memory_thread = threading.Thread(
+            target=analyze_customer_memory_in_background,
+            args=(customer_id, history, user_message),
+            name="customer-memory-analysis",
+            daemon=True,
+        )
+        memory_thread.start()
 
         logger.info(
             "WhatsApp response generated and conversation saved: "
