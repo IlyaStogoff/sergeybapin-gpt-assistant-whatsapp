@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import re
 import urllib.request
 import urllib.error
 import threading
@@ -681,21 +682,99 @@ def mask_id(value):
 # WHATSAPP AUTORESPONDER
 # --------------------------------------------------
 
+
+DANA_SIGNATURE = "Дана👩🏻‍💼 : "
+
+
+def format_dana_message(message):
+    """Добавляет подпись Даны ровно один раз."""
+    text = str(message or "").strip()
+    if text.startswith(DANA_SIGNATURE):
+        return text
+    # Не дублируем подпись, если модель вернула её без пробела после двоеточия.
+    if text.startswith("Дана👩🏻‍💼"):
+        text = re.sub(r"^Дана👩🏻‍💼\s*:?\s*", "", text)
+    return DANA_SIGNATURE + text
+
+
+def detect_attachment_kind(message):
+    """
+    AutoResponder передаёт только маркер вложения, а не сам файл.
+    Определяем маркер в начале сообщения, чтобы не реагировать
+    на случайные эмодзи внутри обычного текста.
+    """
+    text = str(message or "").strip()
+    if not text:
+        return None
+
+    # Если вместе с маркером передано имя файла, расширение уточняет тип.
+    lowered = text.lower()
+    if re.search(r"\.(pdf|cdr|ai|eps|svg|psd|ai|docx?|xlsx?|zip)(?:$|[\s?])", lowered):
+        return "file"
+    if re.search(r"\.(png|jpe?g|gif|webp|bmp|tiff?)(?:$|[\s?])", lowered):
+        return "image"
+    if re.search(r"\.(mp3|m4a|ogg|opus|wav|amr|aac)(?:$|[\s?])", lowered):
+        return "audio"
+
+    # Проверяем только начало сообщения: текст клиента может содержать
+    # обычные эмодзи, не связанные с вложениями.
+    leading = text[:8]
+    if any(marker in leading for marker in ("🎤", "🎙", "🎧", "🎵", "🔊", "🗣")):
+        return "audio"
+    if any(marker in leading for marker in ("📷", "📸", "🖼", "🌄", "🏞")):
+        return "image"
+    if any(marker in leading for marker in ("📎", "📄", "📃", "🗎", "📁", "🗂", "📕", "📑")):
+        return "file"
+
+    # Некоторые версии AutoResponder добавляют маркер после короткой подписи.
+    # В таком случае распознаём маркер, только если сообщение короткое.
+    if len(text) <= 40:
+        if any(marker in text for marker in ("🎤", "🎙", "🎧", "🎵", "🔊", "🗣")):
+            return "audio"
+        if any(marker in text for marker in ("📷", "📸", "🖼")):
+            return "image"
+        if any(marker in text for marker in ("📎", "📄", "📃", "🗎", "📁", "🗂", "📕", "📑")):
+            return "file"
+
+    return None
+
+
+def attachment_acknowledgement(kind):
+    if kind == "image":
+        return (
+            "Вижу, вы отправили изображение 😊\n\n"
+            "Передала его нашему дизайнеру на проверку. Как только дизайнер "
+            "проверит, подходит ли макет для печати наклеек или нужно что-то "
+            "исправить, мы сразу вам напишем."
+        )
+    if kind == "file":
+        return (
+            "Вижу, вы отправили файл 😊\n\n"
+            "Передала его нашему дизайнеру на проверку. Как только дизайнер "
+            "проверит, подходит ли макет для печати наклеек или нужно что-то "
+            "исправить, мы сразу вам напишем."
+        )
+    return (
+        "Вижу, вы отправили голосовое сообщение 😊\n\n"
+        "Передала его менеджеру. Если нужно, мы уточним информацию и ответим вам."
+    )
+
+
 @app.route("/whatsapp", methods=["POST"])
 def handle_whatsapp():
     if client is None:
         logger.error("OPENAI_API_KEY is not configured")
         return jsonify({
-            "replies": [{"message": "Сервис временно недоступен. Попробуйте позже."}]
+            "replies": [{"message": format_dana_message("Сервис временно недоступен. Попробуйте позже.")}]
         }), 503
 
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
-        return jsonify({"replies": [{"message": "⚠️ Некорректный запрос"}]}), 400
+        return jsonify({"replies": [{"message": format_dana_message("⚠️ Некорректный запрос")}]}), 400
 
     query = data.get("query")
     if not isinstance(query, dict):
-        return jsonify({"replies": [{"message": "⚠️ Сообщение не получено"}]}), 400
+        return jsonify({"replies": [{"message": format_dana_message("⚠️ Сообщение не получено")}]}), 400
 
     sender = query.get("sender")
     chat_id = query.get("chatId")
@@ -711,11 +790,11 @@ def handle_whatsapp():
 
     user_message = query.get("message")
     if not isinstance(user_message, str) or not user_message.strip():
-        return jsonify({"replies": [{"message": "⚠️ Сообщение не получено"}]}), 400
+        return jsonify({"replies": [{"message": format_dana_message("⚠️ Сообщение не получено")}]}), 400
 
     if query.get("isGroup"):
         return jsonify({
-            "replies": [{"message": "Групповые чаты пока не поддерживаются."}]
+            "replies": [{"message": format_dana_message("Групповые чаты пока не поддерживаются.")}]
         })
 
     user_message = user_message.strip()
@@ -728,6 +807,17 @@ def handle_whatsapp():
 
         save_conversation_message(conversation_id, "inbound", user_message)
 
+        attachment_kind = detect_attachment_kind(user_message)
+        if attachment_kind:
+            answer = format_dana_message(attachment_acknowledgement(attachment_kind))
+            save_conversation_message(conversation_id, "outbound", answer)
+            logger.info(
+                "WhatsApp attachment acknowledged: kind=%s, customer_id=%s",
+                attachment_kind,
+                mask_id(customer_id)
+            )
+            return jsonify({"replies": [{"message": answer}]})
+
         answer = run_agent(
             user_message,
             history=history,
@@ -739,6 +829,7 @@ def handle_whatsapp():
                 "Попробуйте повторить вопрос."
             )
 
+        answer = format_dana_message(answer)
         save_conversation_message(conversation_id, "outbound", answer)
 
         # Анализ памяти запускаем в отдельном потоке, чтобы не задерживать
@@ -763,7 +854,7 @@ def handle_whatsapp():
         logger.exception("OpenAI API error")
         return jsonify({
             "replies": [{
-                "message": (
+                "message": format_dana_message(
                     "Извините, возникла временная техническая "
                     "проблема. Попробуйте немного позже."
                 )
@@ -773,7 +864,7 @@ def handle_whatsapp():
     except Exception:
         logger.exception("Unexpected application error")
         return jsonify({
-            "replies": [{"message": "Извините, произошла техническая ошибка."}]
+            "replies": [{"message": format_dana_message("Извините, произошла техническая ошибка.")}]
         }), 500
 
 
