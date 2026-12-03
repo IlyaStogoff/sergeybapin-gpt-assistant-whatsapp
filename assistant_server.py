@@ -683,18 +683,25 @@ def mask_id(value):
 # --------------------------------------------------
 
 
-DANA_SIGNATURE = "Дана👩🏻‍💼 : "
-
-
 def format_dana_message(message):
-    """Добавляет подпись Даны ровно один раз."""
+    """Убирает старую подпись, если модель её добавила, и пишет Вы/Ваш с заглавной."""
     text = str(message or "").strip()
-    if text.startswith(DANA_SIGNATURE):
-        return text
-    # Не дублируем подпись, если модель вернула её без пробела после двоеточия.
-    if text.startswith("Дана👩🏻‍💼"):
-        text = re.sub(r"^Дана👩🏻‍💼\s*:?\s*", "", text)
-    return DANA_SIGNATURE + text
+    text = re.sub(r"^Дана👩🏻‍💼\s*:?[ \t]*", "", text)
+
+    formal_words = (
+        "вы", "ваш", "ваша", "ваше", "ваши", "вашего", "вашей",
+        "вашему", "вашим", "вашими", "ваших", "вам", "вас", "вами",
+    )
+    pattern = r"\b(" + "|".join(formal_words) + r")\b"
+    return re.sub(pattern, lambda match: match.group(0).capitalize(), text, flags=re.IGNORECASE)
+
+
+def is_followup_attachment(history):
+    """True, если последнее сообщение клиента в истории было картинкой или файлом."""
+    for item in reversed(history or []):
+        if item.get("role") == "user":
+            return detect_attachment_kind(item.get("content", "")) in ("image", "file")
+    return False
 
 
 def detect_attachment_kind(message):
@@ -742,21 +749,21 @@ def detect_attachment_kind(message):
 def attachment_acknowledgement(kind):
     if kind == "image":
         return (
-            "Вижу, вы отправили изображение 😊\n\n"
+            "Вижу, Вы отправили изображение 😊\n\n"
             "Передала его нашему дизайнеру на проверку. Как только дизайнер "
             "проверит, подходит ли макет для печати наклеек или нужно что-то "
-            "исправить, мы сразу вам напишем."
+            "исправить, мы сразу Вам напишем."
         )
     if kind == "file":
         return (
-            "Вижу, вы отправили файл 😊\n\n"
+            "Вижу, Вы отправили файл 😊\n\n"
             "Передала его нашему дизайнеру на проверку. Как только дизайнер "
             "проверит, подходит ли макет для печати наклеек или нужно что-то "
-            "исправить, мы сразу вам напишем."
+            "исправить, мы сразу Вам напишем."
         )
     return (
-        "Вижу, вы отправили голосовое сообщение 😊\n\n"
-        "Передала его менеджеру. Если нужно, мы уточним информацию и ответим вам."
+        "Вижу, Вы отправили голосовое сообщение 😊\n\n"
+        "Передала его менеджеру. Если нужно, мы уточним информацию и ответим Вам."
     )
 
 
@@ -809,7 +816,13 @@ def handle_whatsapp():
 
         attachment_kind = detect_attachment_kind(user_message)
         if attachment_kind:
-            answer = format_dana_message(attachment_acknowledgement(attachment_kind))
+            # На первое изображение/файл отвечаем подробно, на следующие подряд — кратко.
+            if attachment_kind in ("image", "file") and is_followup_attachment(history):
+                answer = "Принято."
+            else:
+                answer = attachment_acknowledgement(attachment_kind)
+
+            answer = format_dana_message(answer)
             save_conversation_message(conversation_id, "outbound", answer)
             logger.info(
                 "WhatsApp attachment acknowledged: kind=%s, customer_id=%s",
