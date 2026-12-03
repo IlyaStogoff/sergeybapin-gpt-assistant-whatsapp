@@ -696,74 +696,76 @@ def format_dana_message(message):
     return re.sub(pattern, lambda match: match.group(0).capitalize(), text, flags=re.IGNORECASE)
 
 
-def is_followup_attachment(history):
-    """True, если последнее сообщение клиента в истории было картинкой или файлом."""
+def detect_attachment_kind(message):
+    """
+    Определяет только тип вложения по маркеру AutoResponder или расширению файла.
+    Само содержимое изображения/файла/голосового сообщения не анализируется.
+    """
+    text = str(message or "").strip()
+    if not text:
+        return None
+
+    voice_markers = ("🎤", "🎙", "🎧", "🎵", "🔊", "🗣")
+    image_markers = ("📷", "📸", "🖼", "🌄", "🏞")
+    file_markers = ("📎", "📄", "📃", "🗎", "📁", "🗂", "📕", "📑")
+
+    if any(marker in text for marker in voice_markers):
+        return "voice"
+    if any(marker in text for marker in image_markers):
+        return "image"
+    if any(marker in text for marker in file_markers):
+        return "file"
+
+    extension = re.search(
+        r"\.(pdf|cdr|ai|eps|svg|psd|docx?|xlsx?|zip|png|jpe?g|gif|webp|bmp|tiff?|mp3|m4a|ogg|opus|wav|amr|aac)(?:$|[\s?])",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if extension:
+        ext = extension.group(1).lower()
+        if ext in ("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"):
+            return "image"
+        if ext in ("mp3", "m4a", "ogg", "opus", "wav", "amr", "aac"):
+            return "voice"
+        return "file"
+
+    return None
+
+
+def previous_message_was_image_or_file(history):
+    """Проверяет, было ли предыдущее сообщение клиента вложением image/file."""
     for item in reversed(history or []):
         if item.get("role") == "user":
             return detect_attachment_kind(item.get("content", "")) in ("image", "file")
     return False
 
 
-def detect_attachment_kind(message):
-    """
-    AutoResponder передаёт только маркер вложения, а не сам файл.
-    Определяем маркер в начале сообщения, чтобы не реагировать
-    на случайные эмодзи внутри обычного текста.
-    """
-    text = str(message or "").strip()
-    if not text:
-        return None
+def attachment_acknowledgement(kind, is_followup=False):
+    """Готовые ответы на вложения без анализа их содержимого."""
+    if kind == "voice":
+        return (
+            "Вижу, Вы отправили голосовое сообщение 😊 "
+            "Чтобы мы быстрее обработали Ваш запрос, пожалуйста, напишите его текстом."
+        )
 
-    # Если вместе с маркером передано имя файла, расширение уточняет тип.
-    lowered = text.lower()
-    if re.search(r"\.(pdf|cdr|ai|eps|svg|psd|ai|docx?|xlsx?|zip)(?:$|[\s?])", lowered):
-        return "file"
-    if re.search(r"\.(png|jpe?g|gif|webp|bmp|tiff?)(?:$|[\s?])", lowered):
-        return "image"
-    if re.search(r"\.(mp3|m4a|ogg|opus|wav|amr|aac)(?:$|[\s?])", lowered):
-        return "audio"
+    if is_followup:
+        return "Принято."
 
-    # Проверяем только начало сообщения: текст клиента может содержать
-    # обычные эмодзи, не связанные с вложениями.
-    leading = text[:8]
-    if any(marker in leading for marker in ("🎤", "🎙", "🎧", "🎵", "🔊", "🗣")):
-        return "audio"
-    if any(marker in leading for marker in ("📷", "📸", "🖼", "🌄", "🏞")):
-        return "image"
-    if any(marker in leading for marker in ("📎", "📄", "📃", "🗎", "📁", "🗂", "📕", "📑")):
-        return "file"
-
-    # Некоторые версии AutoResponder добавляют маркер после короткой подписи.
-    # В таком случае распознаём маркер, только если сообщение короткое.
-    if len(text) <= 40:
-        if any(marker in text for marker in ("🎤", "🎙", "🎧", "🎵", "🔊", "🗣")):
-            return "audio"
-        if any(marker in text for marker in ("📷", "📸", "🖼")):
-            return "image"
-        if any(marker in text for marker in ("📎", "📄", "📃", "🗎", "📁", "🗂", "📕", "📑")):
-            return "file"
-
-    return None
-
-
-def attachment_acknowledgement(kind):
     if kind == "image":
         return (
             "Вижу, Вы отправили изображение 😊\n\n"
-            "Передала его нашему дизайнеру на проверку. Как только дизайнер "
-            "проверит, подходит ли макет для печати наклеек или нужно что-то "
-            "исправить, мы сразу Вам напишем."
+            "Передала его нашему дизайнеру на проверку. Как только он проверит, "
+            "подходит ли макет для печати наклеек или нужно что-то исправить, "
+            "мы сразу Вам напишем.\n\n"
+            "Подскажите, пожалуйста, сколько всего изображений и файлов Вы планируете отправить?"
         )
-    if kind == "file":
-        return (
-            "Вижу, Вы отправили файл 😊\n\n"
-            "Передала его нашему дизайнеру на проверку. Как только дизайнер "
-            "проверит, подходит ли макет для печати наклеек или нужно что-то "
-            "исправить, мы сразу Вам напишем."
-        )
+
     return (
-        "Вижу, Вы отправили голосовое сообщение 😊\n\n"
-        "Передала его менеджеру. Если нужно, мы уточним информацию и ответим Вам."
+        "Вижу, Вы отправили файл 😊\n\n"
+        "Передала его нашему дизайнеру на проверку. Как только он проверит, "
+        "подходит ли макет для печати наклеек или нужно что-то исправить, "
+        "мы сразу Вам напишем.\n\n"
+        "Подскажите, пожалуйста, сколько всего файлов и изображений Вы планируете отправить?"
     )
 
 
@@ -816,17 +818,22 @@ def handle_whatsapp():
 
         attachment_kind = detect_attachment_kind(user_message)
         if attachment_kind:
-            # На первое изображение/файл отвечаем подробно, на следующие подряд — кратко.
-            if attachment_kind in ("image", "file") and is_followup_attachment(history):
-                answer = "Принято."
-            else:
-                answer = attachment_acknowledgement(attachment_kind)
-
+            # Для первого фото/файла — полное подтверждение и вопрос об общем количестве.
+            # Для следующих подряд фото/файлов — короткое «Принято.».
+            is_followup = (
+                attachment_kind in ("image", "file")
+                and previous_message_was_image_or_file(history)
+            )
+            answer = attachment_acknowledgement(
+                attachment_kind,
+                is_followup=is_followup,
+            )
             answer = format_dana_message(answer)
             save_conversation_message(conversation_id, "outbound", answer)
             logger.info(
-                "WhatsApp attachment acknowledged: kind=%s, customer_id=%s",
+                "WhatsApp attachment acknowledged: kind=%s, followup=%s, customer_id=%s",
                 attachment_kind,
+                is_followup,
                 mask_id(customer_id)
             )
             return jsonify({"replies": [{"message": answer}]})
