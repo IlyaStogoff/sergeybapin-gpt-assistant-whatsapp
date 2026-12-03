@@ -94,6 +94,78 @@ if SUPABASE_URL and SUPABASE_SECRET_KEY:
         SUPABASE_SECRET_KEY
     )
 
+def get_or_create_customer(query):
+    if supabase is None:
+        raise RuntimeError("Supabase is not configured")
+
+    chat_id = query.get("chatId")
+    sender = str(query.get("sender") or "").strip()
+
+    if not chat_id:
+        raise ValueError("WhatsApp chatId is missing")
+
+    # Определяем, передан ли номер телефона.
+    digits = "".join(char for char in sender if char.isdigit())
+    is_phone = len(digits) >= 7
+
+    phone = sender if is_phone else None
+    name = sender if sender else "Клиент"
+
+    # Ищем существующего клиента.
+    result = (
+        supabase.table("customers")
+        .select("id, phone, name, whatsapp_chat_id")
+        .eq("whatsapp_chat_id", str(chat_id))
+        .limit(1)
+        .execute()
+    )
+
+    if result.data:
+        customer = result.data[0]
+        updates = {}
+
+        # Если раньше вместо имени был номер,
+        # а теперь появилось имя — обновляем имя.
+        if sender and not is_phone:
+            old_name = str(customer.get("name") or "")
+            old_digits = "".join(
+                char for char in old_name if char.isdigit()
+            )
+
+            if len(old_digits) >= 7:
+                updates["name"] = sender
+
+        # Сохраняем номер, если он появился впервые.
+        if phone and not customer.get("phone"):
+            updates["phone"] = phone
+
+        if updates:
+            supabase.table("customers").update(
+                updates
+            ).eq("id", customer["id"]).execute()
+
+        return customer["id"]
+
+    # Создаём нового клиента.
+    new_customer = {
+        "whatsapp_chat_id": str(chat_id),
+        "phone": phone,
+        "name": name
+    }
+
+    result = (
+        supabase.table("customers")
+        .insert(new_customer)
+        .execute()
+    )
+
+    if not result.data:
+        raise RuntimeError("Failed to create customer")
+
+    logger.info("New WhatsApp customer created")
+
+    return result.data[0]["id"]
+
 # --------------------------------------------------
 # EXCEL PRICE CALCULATOR
 # --------------------------------------------------
