@@ -1,4 +1,3 @@
-
 import os
 import json
 import logging
@@ -384,6 +383,12 @@ def handle_whatsapp():
                 "message": "⚠️ Сообщение не получено"
             }]
         }), 400
+
+    logger.info(
+        "Incoming webhook fields: top-level=%s, query=%s",
+        list(data.keys()),
+        list(query.keys())
+    )
 
     user_message = query.get("message")
 
