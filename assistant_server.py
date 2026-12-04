@@ -250,6 +250,27 @@ def load_customer_memory(customer_id):
     ]
 
 
+def load_business_rules():
+    """
+    Загружает общие правила и знания компании из WhatsApp Supabase.
+    """
+    if supabase is None:
+        return []
+
+    try:
+        result = (
+            supabase.table("business_rules")
+            .select("rule_key, description, rule_value")
+            .order("rule_key")
+            .execute()
+        )
+
+        return result.data or []
+
+    except Exception:
+        logger.exception("Failed to load business rules")
+        return []
+
 def suggest_customer_memories(customer_id, history, current_message, db_client=None, openai_client=None):
     """
     Извлекает только явно сообщённые клиентом долговременные сведения
