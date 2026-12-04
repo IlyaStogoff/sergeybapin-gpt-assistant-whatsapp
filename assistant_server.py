@@ -295,7 +295,7 @@ def suggest_customer_memories(customer_id, history, current_message, db_client=N
     if not user_messages:
         return 0
 
-    transcript = "\\n".join(f"- {message}" for message in user_messages)
+    transcript = "\n".join(f"- {message}" for message in user_messages)
 
     extraction = ai_client.responses.create(
         model=OPENAI_MODEL,
@@ -310,7 +310,7 @@ def suggest_customer_memories(customer_id, history, current_message, db_client=N
             "Не сохраняй разовые вопросы, разовые размеры/тиражи, текущие адреса доставки, "
             "временные обстоятельства, предположения и сведения из реплик ассистента. "
             "Не выводи факт из одного случайного заказа, если клиент не обозначил его как "
-            "обычное или постоянное предпочтение. Если подходящих фактов нет, верни "
+            "обычное или постоянное предпочтение. "
             "Если подходящих фактов нет, верни JSON с пустым массивом facts. "
             "Категории делай короткими и понятными, например "
             "preferred_language, delivery_preference, product_preference, "
@@ -327,7 +327,7 @@ def suggest_customer_memories(customer_id, history, current_message, db_client=N
 
     # Поддерживаем JSON, даже если модель случайно обернула его в code fence.
     if raw.startswith("```"):
-        raw = raw.split("\\n", 1)[-1]
+        raw = raw.split("\n", 1)[-1]
         if raw.endswith("```"):
             raw = raw[:-3].strip()
 
