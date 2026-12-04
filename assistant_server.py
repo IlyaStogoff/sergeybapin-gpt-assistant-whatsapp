@@ -571,6 +571,27 @@ def run_agent(user_message, history=None, customer_memory=None):
             + "\n".join(memory_lines)
         )
 
+    # Общие знания и правила компании из Supabase
+    business_rules = load_business_rules()
+
+    if business_rules:
+        business_lines = []
+
+        for rule in business_rules:
+            business_lines.append(
+                f"Название: {rule.get('description')}\n"
+                f"Ключ: {rule.get('rule_key')}\n"
+                f"Содержание: {json.dumps(rule.get('rule_value'), ensure_ascii=False)}"
+            )
+
+        instructions += (
+            "\n\nАКТУАЛЬНЫЕ ЗНАНИЯ И ПРАВИЛА КОМПАНИИ:\n"
+            "Используй эту информацию при ответах клиентам. "
+            "Не противоречь сохранённым правилам. "
+            "Если нужной информации нет, не придумывай её.\n\n"
+            + "\n\n".join(business_lines)
+        )
+
     conversation_input = list(history)
     conversation_input.append({"role": "user", "content": user_message})
 
