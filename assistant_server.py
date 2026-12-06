@@ -208,15 +208,41 @@ def get_or_create_customer(query):
     return result.data[0]["id"]
 
 
-def dana_is_enabled(customer_id):
-    """Read the per-customer control from the WhatsApp database, never from chat input."""
+def dana_get_status(customer_id):
+    """Read trusted per-customer state and revision, never from chat input."""
     try:
-        result = (supabase.table("customers").select("dana_enabled")
+        result = (supabase.table("customers")
+                  .select("dana_enabled,dana_status_changed_at")
                   .eq("id", customer_id).limit(1).execute())
-        return bool(result.data and result.data[0].get("dana_enabled") is True)
+        return result.data[0] if result.data else None
     except Exception as exc:
-        # Fail closed: a database error must not bypass a manual pause.
         logger.error("DANA_STATUS lookup failed: %s", type(exc).__name__)
+        return None
+
+
+def dana_is_enabled(customer_id):
+    state = dana_get_status(customer_id)
+    return bool(state and state.get("dana_enabled") is True)
+
+
+def pause_after_handoff(customer_id, original_state):
+    """Pause only the enabled revision observed at start; never undo a newer admin action."""
+    if not original_state or original_state.get("dana_enabled") is not True:
+        return False
+    try:
+        changed_at = datetime.now(timezone.utc).isoformat()
+        query = (supabase.table("customers")
+                 .update({"dana_enabled": False, "dana_status_changed_at": changed_at})
+                 .eq("id", customer_id).eq("dana_enabled", True))
+        previous = original_state.get("dana_status_changed_at")
+        query = (query.is_("dana_status_changed_at", "null") if previous is None
+                 else query.eq("dana_status_changed_at", previous))
+        result = query.select("id,dana_enabled,dana_status_changed_at").execute()
+        paused = bool(result.data and result.data[0].get("dana_enabled") is False)
+        logger.info("DANA_HANDOFF autopause=%s", "confirmed" if paused else "revision_changed")
+        return paused
+    except Exception as exc:
+        logger.error("DANA_HANDOFF autopause failed: %s", type(exc).__name__)
         return False
 
 
@@ -691,7 +717,7 @@ def calculate_sticker_price(width, height, quantity, customerType="client", mate
 
 
 # --------------------------------------------------
-# TELEGRAM ADMIN ALERTS (notification only; no automatic pause yet)
+# TELEGRAM ADMIN ALERTS AND HANDOFF
 # --------------------------------------------------
 
 HANDOFF_REASONS = {
@@ -771,7 +797,8 @@ def notify_telegram(event_key, customer_id, conversation_id, sender, kind, reaso
         lines.append("Суть: " + brief)
     if kind == "attachment":
         lines.append("Содержимое вложения Дане недоступно.")
-    lines.append("Автопауза: пока не включена.")
+    lines.append("После подтверждения отправки сервер попробует отключить Дану. Статус проверьте в админке."
+                 if kind == "handoff" else "Обычное вложение: Дана продолжает работу.")
     lines.append(datetime.now(ZoneInfo("Asia/Almaty")).strftime("%d.%m.%Y %H:%M"))
     message = "\n".join(lines)
     try:
@@ -783,11 +810,9 @@ def notify_telegram(event_key, customer_id, conversation_id, sender, kind, reaso
     except Exception as exc:
         # 23505: same event has already been reserved; no second delivery.
         if str(getattr(exc, "code", "")) == "23505":
-            try:
-                row = supabase.table("telegram_notifications").select("status").eq("event_key", event_key).limit(1).execute()
-                return bool(row.data and row.data[0].get("status") == "sent")
-            except Exception:
-                return False
+            # A replay must not pause a customer a second time after a manual resume.
+            logger.info("TELEGRAM event already reserved; replay suppressed")
+            return None
         logger.error("TELEGRAM journal insert failed: %s", type(exc).__name__)
         return False
     status, message_id = telegram_send(message)
@@ -803,7 +828,7 @@ def notify_telegram(event_key, customer_id, conversation_id, sender, kind, reaso
 
 HANDOFF_TOOL = {
     "type": "function", "name": "notify_manager",
-    "description": "Уведомляет настоящего менеджера только о текущем диалоге, когда требуется ручное решение. Автопауза не выполняется. Не применяется к обычному фото/файлу/голосовому, их обработает сервер.",
+    "description": "Уведомляет настоящего менеджера только о текущем диалоге, когда требуется ручное решение. После подтверждения уведомления сервер попытается отключить автоответы и завершит текущий диалог. Не применяется к обычному фото/файлу/голосовому, их обработает сервер.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -966,6 +991,27 @@ def render_agent_answer(answer, quotes, history, user_message):
     return text.strip()
 
 
+def handoff_reply(notified, language="ru", now=None):
+    """One truthful final message; no second LLM request is required for handoff."""
+    if not notified:
+        return ("Бұл сұрақты менеджер нақтылауы қажет. Қазір хабарлама жіберу мүмкін болмады. Кейінірек қайта жазуыңызды сұраймыз."
+                if language == "kk" else
+                "Этот вопрос нужно уточнить у менеджера. Сейчас не удалось передать обращение. Пожалуйста, напишите немного позже.")
+    now = now or datetime.now(ZoneInfo("Asia/Almaty"))
+    hour = now.hour + now.minute / 60
+    # Saturday opening applies to Almaty only; don't promise availability elsewhere.
+    clearly_closed = (now.weekday() == 6 or
+                      (now.weekday() == 5 and not 10 <= hour < 13) or
+                      (now.weekday() < 5 and not 9 <= hour < 18))
+    if language == "kk":
+        return ("Сұрағыңызды менеджерге жолдадым. Қазір жұмыс уақыты емес, сондықтан менеджер келесі жұмыс уақытында жауап береді."
+                if clearly_closed else
+                "Сұрағыңызды менеджерге жолдадым. Мүмкіндік болғанда Сізге жауап береді.")
+    return ("Передала Ваш вопрос менеджеру. Сейчас нерабочее время, поэтому ответ ожидается в ближайшее рабочее время."
+            if clearly_closed else
+            "Передала Ваш вопрос менеджеру. Он ответит Вам при первой возможности.")
+
+
 def run_agent(user_message, history=None, customer_memory=None, customer_type="client", language="ru", attachment_context=None, notify_callback=None):
     history = history or []
     customer_memory = customer_memory or []
@@ -974,8 +1020,12 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
 
     tools = TOOLS + [HANDOFF_TOOL] if notify_callback else TOOLS
     stable_instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
-    handoff_result = None
     instructions = "Подтверждённый сервером тип прайса: " + customer_type + "."
+    instructions += (
+        "\nСервер разрешил обработку текущего запроса. Предыдущая передача менеджеру в истории "
+        "не означает, что сейчас действует пауза: администратор мог снова включить Дану. "
+        "Отвечай на новый содержательный вопрос. Не повторяй передачу без новой причины."
+    )
     local_now = datetime.now(ZoneInfo("Asia/Almaty"))
     instructions += "\nМестная дата и время Казахстана: " + local_now.strftime("%Y-%m-%d %H:%M") + "."
     if any(item.get("role") == "assistant" and local_message_day(item) == local_now.date()
@@ -1027,9 +1077,10 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
         stable_instructions += (
             "\n\nТЕХНИЧЕСКОЕ УТОЧНЕНИЕ: инструмент notify_manager реально отправляет уведомление "
             "менеджеру. При причинах передачи из human_handoff вызывай его один раз для текущего "
-            "вопроса. Обычные вложения уведомляет сервер. Автопауза пока технически не реализована; "
-            "не обещай отключение Даны. Только success=true подтверждает отправку уведомления, "
-            "не подтверждает прочтение, проверку или решение. При сбое не утверждай, что менеджер уведомлён."
+            "вопроса. Обычные вложения уведомляет сервер и не отключают автоответы сами по себе. "
+            "При выборе notify_manager сервер самостоятельно завершит ответ клиенту и после успешного "
+            "уведомления попытается поставить диалог на паузу. Не требуется дополнительный текст или расчёт. "
+            "Не утверждай, что менеджер уведомлён, без фактического вызова инструмента."
         )
     else:
         stable_instructions += (
@@ -1064,6 +1115,20 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
         if not function_calls:
             break
 
+        handoff_call = next((item for item in function_calls
+                             if item.name == "notify_manager" and notify_callback), None)
+        if handoff_call is not None:
+            try:
+                args = json.loads(handoff_call.arguments)
+                delivery = notify_callback("handoff", args.get("reason"), args.get("summary", ""))
+                if delivery is None:
+                    return NO_REPLY
+                notified = delivery is True
+            except Exception as exc:
+                logger.warning("TELEGRAM handoff failed: %s", type(exc).__name__)
+                notified = False
+            return handoff_reply(notified, language)
+
         tool_outputs = []
         for item in function_calls:
             if item.name == "calculate_sticker_price":
@@ -1087,15 +1152,6 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
                     calculation.pop("short_quote", None)
                     calculation["quote_marker"] = marker
                     calculation["presentation"] = "full" if full else "short"
-            elif item.name == "notify_manager" and notify_callback:
-                if handoff_result is None:
-                    try:
-                        args = json.loads(item.arguments)
-                        handoff_result = bool(notify_callback("handoff", args.get("reason"), args.get("summary", "")))
-                    except Exception as exc:
-                        logger.warning("TELEGRAM handoff failed: %s", type(exc).__name__)
-                        handoff_result = False
-                result = {"success": handoff_result, "paused": False}
             else:
                 result = {"success": False, "error": "Unknown function"}
 
@@ -1113,7 +1169,7 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
             tools=tools,
             max_output_tokens=700
         )
-        log_ai_usage(response, "handoff_followup" if any(x.name == "notify_manager" for x in function_calls) else "price_followup", OPENAI_MODEL)
+        log_ai_usage(response, "price_followup", OPENAI_MODEL)
 
     return render_agent_answer(response.output_text, quotes, history, user_message)
 
@@ -1501,8 +1557,8 @@ def handle_whatsapp():
         customer_id = get_or_create_customer(query)
         conversation_id = get_or_create_conversation(customer_id)
         # Keep the incoming conversation record even while the assistant is paused.
-        enabled = dana_is_enabled(customer_id)
-        if not enabled:
+        original_state = dana_get_status(customer_id)
+        if not original_state or original_state.get("dana_enabled") is not True:
             save_conversation_message(conversation_id, "inbound", user_message)
             logger.info("DANA_STATUS paused or unavailable; no autonomous reply")
             return jsonify({"replies": []})
@@ -1515,6 +1571,18 @@ def handle_whatsapp():
             }), 503
         language = dialog_language(user_message, history)
         notify_callback = None
+        handoff_paused = False
+
+        def finish_handoff():
+            # Only the request that successfully paused its own customer revision
+            # can send the last handoff message; later requests stop at the initial gate.
+            answer = format_dana_message(handoff_reply(True, language))
+            try:
+                save_conversation_message(conversation_id, "outbound", answer)
+            except Exception as exc:
+                logger.error("DANA_HANDOFF final reply history failed: %s", type(exc).__name__)
+            return jsonify({"replies": [{"message": answer}]})
+
         if telegram_ready(webhook_authenticated):
             # Use a trusted inbound event id when the transport provides one.
             # AutoResponder often omits it; then dedup is limited to the current request
@@ -1522,10 +1590,17 @@ def handle_whatsapp():
             raw_event = query.get("messageId") or query.get("message_id") or uuid.uuid4().hex
             event_base = hashlib.sha256((str(conversation_id) + ":" + str(raw_event)).encode()).hexdigest()
             def notify_callback(kind, reason, summary=""):
-                if not dana_is_enabled(customer_id):
+                nonlocal handoff_paused
+                current = dana_get_status(customer_id)
+                if not current or current.get("dana_enabled") is not True:
                     return False
-                return notify_telegram(event_base + ":" + kind, customer_id,
+                if current.get("dana_status_changed_at") != original_state.get("dana_status_changed_at"):
+                    return False
+                sent = notify_telegram(event_base + ":" + kind, customer_id,
                                        conversation_id, sender, kind, reason, summary)
+                if sent and kind == "handoff":
+                    handoff_paused = pause_after_handoff(customer_id, original_state)
+                return sent
         elif TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
             logger.warning("TELEGRAM disabled: authenticated webhook and valid credentials required")
         if attachment_kind:
@@ -1553,6 +1628,8 @@ def handle_whatsapp():
                     attachment_context=attachment_kind + ("; продолжение серии" if is_followup else ""),
                     notify_callback=notify_callback,
                 )
+            if handoff_paused:
+                return finish_handoff()
             if reply_is_silent(answer):
                 return jsonify({"replies": []})
             answer = format_dana_message(answer)
@@ -1574,6 +1651,8 @@ def handle_whatsapp():
             user_message, history=history, customer_memory=customer_memory,
             customer_type=customer_type, language=language, notify_callback=notify_callback,
         )
+        if handoff_paused:
+            return finish_handoff()
         if reply_is_silent(answer):
             return jsonify({"replies": []})
         if not answer:
