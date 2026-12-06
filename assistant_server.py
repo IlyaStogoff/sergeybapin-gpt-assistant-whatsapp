@@ -7,6 +7,8 @@ import urllib.error
 import threading
 import hmac
 import math
+import hashlib
+import uuid
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -34,6 +36,8 @@ EXCEL_API_SECRET = os.getenv("EXCEL_API_SECRET")
 # Опциональные настройки. Не включать до настройки заголовка в AutoResponder
 # и проверки официального поля статуса в таблице customers.
 WEBHOOK_SECRET = os.getenv("WHATSAPP_WEBHOOK_SECRET", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 PARTNER_STATUS_COLUMN = os.getenv("CUSTOMER_PARTNER_STATUS_COLUMN", "")
 PARTNER_STATUS_VALUE = os.getenv("CUSTOMER_PARTNER_STATUS_VALUE", "partner")
 NO_REPLY = "[NO_REPLY]"
@@ -675,6 +679,130 @@ def calculate_sticker_price(width, height, quantity, customerType="client", mate
 
 
 # --------------------------------------------------
+# TELEGRAM ADMIN ALERTS (notification only; no automatic pause yet)
+# --------------------------------------------------
+
+HANDOFF_REASONS = {
+    "customer_request": "Клиент просит менеджера",
+    "quality_claim": "Жалоба или производственный брак",
+    "refund_or_compensation": "Возврат или компенсация",
+    "production_order_change": "Изменение заказа после запуска",
+    "late_payment": "Оплата после установленного срока",
+    "production_delay": "Задержка производства",
+    "delivery_delay": "Проблема с доставкой",
+    "nonstandard_order": "Нестандартный заказ",
+    "large_order": "Тираж свыше 200.000шт",
+    "individual_pricing": "Индивидуальная цена или условия",
+    "partner_status_request": "Запрос партнёрского статуса",
+    "postpayment_request": "Запрос постоплаты",
+    "technical_problem": "Техническая проблема",
+    "missing_information": "Нет подтверждённой информации",
+    "conflict": "Конфликт / недовольство",
+    "agent_dissatisfaction": "Недовольство работой Даны",
+}
+MEDIA_REASONS = {
+    "image": "Фото — проверьте переписку",
+    "file": "Файл — проверьте переписку",
+    "video": "Видео — проверьте переписку",
+    "voice": "Голосовое сообщение",
+}
+
+def telegram_ready(authenticated):
+    # No administrator events from the unauthenticated legacy webhook.
+    return bool(authenticated and TELEGRAM_BOT_TOKEN
+                and re.fullmatch(r"[1-9]\d{4,19}", TELEGRAM_CHAT_ID)
+                and re.fullmatch(r"\d+:[A-Za-z0-9_-]+", TELEGRAM_BOT_TOKEN))
+
+def telegram_send(text):
+    """Return delivery state, never log Telegram URL or token."""
+    try:
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
+            data=json.dumps({
+                "chat_id": TELEGRAM_CHAT_ID, "text": text,
+                "link_preview_options": {"is_disabled": True},
+            }, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        if obj.get("ok") is True:
+            return "sent", str(obj.get("result", {}).get("message_id", ""))
+        return "failed", None
+    except urllib.error.HTTPError as exc:
+        logger.warning("TELEGRAM HTTP error: status=%s", exc.code)
+        return ("unknown" if exc.code >= 500 else "failed"), None
+    except Exception as exc:
+        logger.warning("TELEGRAM transport error: %s", type(exc).__name__)
+        # A timeout might mean delivery happened; do not automatically retry.
+        return "unknown", None
+
+def notify_telegram(event_key, customer_id, conversation_id, sender, kind, reason, summary=""):
+    """Record before send. A unique key avoids repeat sends for the same event."""
+    if kind == "handoff" and reason not in HANDOFF_REASONS:
+        return False
+    if kind == "attachment" and reason not in MEDIA_REASONS:
+        return False
+    safe_name = " ".join(str(sender or "").split())[:90]
+    # Only a brief model summary, never the complete history or media bytes.
+    brief = " ".join(str(summary or "").split())[:400]
+    # Strip likely sensitive payment credentials and URLs from summaries.
+    brief = re.sub(r"https?://\S+", "[ссылка скрыта]", brief)
+    brief = re.sub(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)", "[номер скрыт]", brief)
+    brief = re.sub(r"(?i)\b(?:pin|cvv|cvc|пароль|код\s+из\s+смс|otp)\s*[:=]?\s*\S+", "[секрет скрыт]", brief)
+    title = ("⚠️ Дана: требуется менеджер" if kind == "handoff"
+             else "📎 Дана: входящее вложение")
+    label = (HANDOFF_REASONS if kind == "handoff" else MEDIA_REASONS)[reason]
+    lines = [title, "Причина: " + label,
+             "Клиент в WhatsApp: " + (safe_name or "без имени"),
+             "ID клиента: " + str(customer_id), "ID диалога: " + str(conversation_id)]
+    if brief:
+        lines.append("Суть: " + brief)
+    if kind == "attachment":
+        lines.append("Содержимое вложения Дане недоступно.")
+    lines.append("Автопауза: пока не включена.")
+    lines.append(datetime.now(ZoneInfo("Asia/Almaty")).strftime("%d.%m.%Y %H:%M"))
+    message = "\n".join(lines)
+    try:
+        supabase.table("telegram_notifications").insert({
+            "event_key": event_key, "customer_id": str(customer_id),
+            "conversation_id": str(conversation_id), "kind": kind,
+            "reason": reason, "message": message, "status": "sending"
+        }).execute()
+    except Exception as exc:
+        # 23505: same event has already been reserved; no second delivery.
+        if str(getattr(exc, "code", "")) == "23505":
+            try:
+                row = supabase.table("telegram_notifications").select("status").eq("event_key", event_key).limit(1).execute()
+                return bool(row.data and row.data[0].get("status") == "sent")
+            except Exception:
+                return False
+        logger.error("TELEGRAM journal insert failed: %s", type(exc).__name__)
+        return False
+    status, message_id = telegram_send(message)
+    try:
+        supabase.table("telegram_notifications").update({
+            "status": status, "telegram_message_id": message_id,
+            "updated_at": datetime.now(timezone.utc).isoformat()
+        }).eq("event_key", event_key).execute()
+    except Exception as exc:
+        logger.error("TELEGRAM journal update failed: %s", type(exc).__name__)
+    logger.info("TELEGRAM notification kind=%s reason=%s status=%s", kind, reason, status)
+    return status == "sent"
+
+HANDOFF_TOOL = {
+    "type": "function", "name": "notify_manager",
+    "description": "Уведомляет настоящего менеджера только о текущем диалоге, когда требуется ручное решение. Автопауза не выполняется. Не применяется к обычному фото/файлу/голосовому, их обработает сервер.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string", "enum": list(HANDOFF_REASONS)},
+            "summary": {"type": "string", "description": "Краткая суть на русском: вопрос, известные параметры и требуемое решение. Не включай секреты, реквизиты, адреса, полный текст переписки."}
+        },
+        "required": ["reason", "summary"], "additionalProperties": False,
+    }, "strict": True
+}
+
+# --------------------------------------------------
 # OPENAI FUNCTION CALLING
 # --------------------------------------------------
 
@@ -826,13 +954,15 @@ def render_agent_answer(answer, quotes, history, user_message):
     return text.strip()
 
 
-def run_agent(user_message, history=None, customer_memory=None, customer_type="client", language="ru", attachment_context=None):
+def run_agent(user_message, history=None, customer_memory=None, customer_type="client", language="ru", attachment_context=None, notify_callback=None):
     history = history or []
     customer_memory = customer_memory or []
     user_message = strip_dana_address(user_message)
     quotes = {}
 
+    tools = TOOLS + [HANDOFF_TOOL] if notify_callback else TOOLS
     stable_instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
+    handoff_result = None
     instructions = "Подтверждённый сервером тип прайса: " + customer_type + "."
     local_now = datetime.now(ZoneInfo("Asia/Almaty"))
     instructions += "\nМестная дата и время Казахстана: " + local_now.strftime("%Y-%m-%d %H:%M") + "."
@@ -881,6 +1011,21 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
             + "\n\n".join(business_lines)
         )
 
+    if notify_callback:
+        stable_instructions += (
+            "\n\nТЕХНИЧЕСКОЕ УТОЧНЕНИЕ: инструмент notify_manager реально отправляет уведомление "
+            "менеджеру. При причинах передачи из human_handoff вызывай его один раз для текущего "
+            "вопроса. Обычные вложения уведомляет сервер. Автопауза пока технически не реализована; "
+            "не обещай отключение Даны. Только success=true подтверждает отправку уведомления, "
+            "не подтверждает прочтение, проверку или решение. При сбое не утверждай, что менеджер уведомлён."
+        )
+    else:
+        stable_instructions += (
+            "\n\nТЕХНИЧЕСКОЕ УТОЧНЕНИЕ: автоматическое уведомление менеджера "
+            "и автопауза сейчас недоступны. Не утверждай, что уведомление отправлено "
+            "или что диалог остановлен; при необходимости сообщи, что вопрос требует менеджера."
+        )
+
     instructions += ("\nСегодня не добавляй бонусы в ответ, если прямой запрос или финальное подтверждение отсутствуют."
                      if not allow_bonus_info(user_message) else "\nКлиент запрашивает условия бонусов/финальные условия; отвечай только по существу.")
     conversation_input = [{"role": item["role"], "content": strip_dana_address(item["content"]) if item["role"] == "user" else item["content"]}
@@ -894,7 +1039,7 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
         model=OPENAI_MODEL,
         instructions=instructions,
         input=conversation_input,
-        tools=TOOLS,
+        tools=tools,
         max_output_tokens=700
     )
     log_ai_usage(response, "reply", OPENAI_MODEL)
@@ -930,6 +1075,15 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
                     calculation.pop("short_quote", None)
                     calculation["quote_marker"] = marker
                     calculation["presentation"] = "full" if full else "short"
+            elif item.name == "notify_manager" and notify_callback:
+                if handoff_result is None:
+                    try:
+                        args = json.loads(item.arguments)
+                        handoff_result = bool(notify_callback("handoff", args.get("reason"), args.get("summary", "")))
+                    except Exception as exc:
+                        logger.warning("TELEGRAM handoff failed: %s", type(exc).__name__)
+                        handoff_result = False
+                result = {"success": handoff_result, "paused": False}
             else:
                 result = {"success": False, "error": "Unknown function"}
 
@@ -944,10 +1098,10 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
             instructions=instructions,
             previous_response_id=response.id,
             input=tool_outputs,
-            tools=TOOLS,
+            tools=tools,
             max_output_tokens=700
         )
-        log_ai_usage(response, "price_followup", OPENAI_MODEL)
+        log_ai_usage(response, "handoff_followup" if any(x.name == "notify_manager" for x in function_calls) else "price_followup", OPENAI_MODEL)
 
     return render_agent_answer(response.output_text, quotes, history, user_message)
 
@@ -1342,11 +1496,25 @@ def handle_whatsapp():
         history = load_conversation_history(conversation_id)
         save_conversation_message(conversation_id, "inbound", user_message)
         language = dialog_language(user_message, history)
+        notify_callback = None
+        if telegram_ready(webhook_authenticated):
+            # Use a trusted inbound event id when the transport provides one.
+            # AutoResponder often omits it; then dedup is limited to the current request
+            # and existing attachment-series detection.
+            raw_event = query.get("messageId") or query.get("message_id") or uuid.uuid4().hex
+            event_base = hashlib.sha256((str(conversation_id) + ":" + str(raw_event)).encode()).hexdigest()
+            def notify_callback(kind, reason, summary=""):
+                return notify_telegram(event_base + ":" + kind, customer_id,
+                                       conversation_id, sender, kind, reason, summary)
+        elif TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+            logger.warning("TELEGRAM disabled: authenticated webhook and valid credentials required")
         if attachment_kind:
             is_followup = (
                 attachment_kind in ("image", "file", "video")
                 and previous_message_was_image_or_file(history)
             )
+            if notify_callback and not is_followup:
+                notify_callback("attachment", attachment_kind)
             if attachment_kind == "voice" or (is_followup and not caption):
                 answer = attachment_acknowledgement(attachment_kind, is_followup, language=language)
             elif (attachment_kind in ("image", "file") and not caption
@@ -1363,6 +1531,7 @@ def handle_whatsapp():
                     history=history, customer_memory=customer_memory,
                     customer_type=customer_type, language=language,
                     attachment_context=attachment_kind + ("; продолжение серии" if is_followup else ""),
+                    notify_callback=notify_callback,
                 )
             if reply_is_silent(answer):
                 return jsonify({"replies": []})
@@ -1381,7 +1550,7 @@ def handle_whatsapp():
         customer_type = resolve_customer_type(customer_id, webhook_authenticated)
         answer = run_agent(
             user_message, history=history, customer_memory=customer_memory,
-            customer_type=customer_type, language=language,
+            customer_type=customer_type, language=language, notify_callback=notify_callback,
         )
         if reply_is_silent(answer):
             return jsonify({"replies": []})
