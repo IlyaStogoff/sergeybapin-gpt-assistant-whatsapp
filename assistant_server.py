@@ -208,6 +208,18 @@ def get_or_create_customer(query):
     return result.data[0]["id"]
 
 
+def dana_is_enabled(customer_id):
+    """Read the per-customer control from the WhatsApp database, never from chat input."""
+    try:
+        result = (supabase.table("customers").select("dana_enabled")
+                  .eq("id", customer_id).limit(1).execute())
+        return bool(result.data and result.data[0].get("dana_enabled") is True)
+    except Exception as exc:
+        # Fail closed: a database error must not bypass a manual pause.
+        logger.error("DANA_STATUS lookup failed: %s", type(exc).__name__)
+        return False
+
+
 def resolve_customer_type(customer_id, webhook_authenticated=False):
     """Партнёрский тариф только из явно настроенного доверенного поля БД."""
     if not webhook_authenticated or not PARTNER_STATUS_COLUMN or supabase is None:
@@ -1445,12 +1457,6 @@ def handle_whatsapp():
         if not hmac.compare_digest(provided_secret.encode("utf-8"), WEBHOOK_SECRET.encode("utf-8")):
             return jsonify({"replies": []}), 401
         webhook_authenticated = True
-    if client is None:
-        logger.error("OPENAI_API_KEY is not configured")
-        return jsonify({
-            "replies": [{"message": format_dana_message("Сервис временно недоступен. Попробуйте позже.")}]
-        }), 503
-
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({"replies": [{"message": format_dana_message("⚠️ Некорректный запрос")}]}), 400
@@ -1490,11 +1496,23 @@ def handle_whatsapp():
         # Always persist an explicit marker so the next text can see a received attachment event.
         user_message = MEDIA_MARKER[attachment_kind] + (" " + caption if caption else "")
 
+    customer_id = None
     try:
         customer_id = get_or_create_customer(query)
         conversation_id = get_or_create_conversation(customer_id)
+        # Keep the incoming conversation record even while the assistant is paused.
+        enabled = dana_is_enabled(customer_id)
+        if not enabled:
+            save_conversation_message(conversation_id, "inbound", user_message)
+            logger.info("DANA_STATUS paused or unavailable; no autonomous reply")
+            return jsonify({"replies": []})
         history = load_conversation_history(conversation_id)
         save_conversation_message(conversation_id, "inbound", user_message)
+        if client is None:
+            logger.error("OPENAI_API_KEY is not configured")
+            return jsonify({
+                "replies": [{"message": format_dana_message("Сервис временно недоступен. Попробуйте позже.")}]
+            }), 503
         language = dialog_language(user_message, history)
         notify_callback = None
         if telegram_ready(webhook_authenticated):
@@ -1504,6 +1522,8 @@ def handle_whatsapp():
             raw_event = query.get("messageId") or query.get("message_id") or uuid.uuid4().hex
             event_base = hashlib.sha256((str(conversation_id) + ":" + str(raw_event)).encode()).hexdigest()
             def notify_callback(kind, reason, summary=""):
+                if not dana_is_enabled(customer_id):
+                    return False
                 return notify_telegram(event_base + ":" + kind, customer_id,
                                        conversation_id, sender, kind, reason, summary)
         elif TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
@@ -1539,6 +1559,8 @@ def handle_whatsapp():
             if not answer:
                 # No reply to subsequent attachment; never send an empty message.
                 return jsonify({"replies": []})
+            if not dana_is_enabled(customer_id):
+                return jsonify({"replies": []})
             save_conversation_message(conversation_id, "outbound", answer)
             logger.info("WhatsApp attachment handled: kind=%s, followup=%s", attachment_kind, is_followup)
             return jsonify({"replies": [{"message": answer}]})
@@ -1563,6 +1585,8 @@ def handle_whatsapp():
         answer = format_dana_message(answer)
         if not answer:
             return jsonify({"replies": []})
+        if not dana_is_enabled(customer_id):
+            return jsonify({"replies": []})
         save_conversation_message(conversation_id, "outbound", answer)
 
         # Keep the existing pending-review memory flow; no speculative automatic
@@ -1586,6 +1610,8 @@ def handle_whatsapp():
 
     except OpenAIError:
         logger.exception("OpenAI API error")
+        if customer_id is None or not dana_is_enabled(customer_id):
+            return jsonify({"replies": []})
         return jsonify({
             "replies": [{
                 "message": format_dana_message(
@@ -1597,6 +1623,8 @@ def handle_whatsapp():
 
     except Exception:
         logger.exception("Unexpected application error")
+        if customer_id is None or not dana_is_enabled(customer_id):
+            return jsonify({"replies": []})
         return jsonify({
             "replies": [{"message": format_dana_message("Извините, произошла техническая ошибка.")}]
         }), 500
