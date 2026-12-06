@@ -35,6 +35,7 @@ EXCEL_API_URL = os.getenv("EXCEL_API_URL")
 EXCEL_API_SECRET = os.getenv("EXCEL_API_SECRET")
 DANA_CATALOG_API_URL = os.getenv("DANA_CATALOG_API_URL", "").strip()
 DANA_CATALOG_API_SECRET = os.getenv("DANA_CATALOG_API_SECRET", "").strip()
+DANA_DRAFT_TEST_CUSTOMER_ID = os.getenv("DANA_DRAFT_TEST_CUSTOMER_ID", "").strip()
 
 # Опциональные настройки. Не включать до настройки заголовка в AutoResponder
 # и проверки официального поля статуса в таблице customers.
@@ -324,6 +325,7 @@ def load_conversation_history(conversation_id, limit=30):
 
 def save_conversation_message(conversation_id, direction, message_text):
     now = datetime.now(timezone.utc).isoformat()
+    message_text = redact_draft_link(message_text)
     supabase.table("conversation_history").insert({
         "conversation_id": conversation_id,
         "direction": direction,
@@ -894,7 +896,7 @@ PRICE_TABLE_RE = re.compile(r"```(?:text|plaintext|markdown)?\s*(?:Тираж|Т
 
 def strip_dana_address(message):
     # AutoResponder test rule prefixes text with «дана». Do not strip from ordinary words.
-    return re.sub(r"^\s*дана(?:\s*[,!:]\s*|\s+)", "", str(message or ""), flags=re.I).strip()
+    return re.sub(r"^\s*дана(?:\s*[,!:]\s*|\s+)", "", redact_draft_link(str(message or "")), flags=re.I).strip()
 
 
 def normalized_size(width, height):
@@ -1083,6 +1085,89 @@ def fetch_customer_catalog(customer_id, action):
     return {"success": False, "code": "unavailable"}
 
 
+
+DRAFT_LINK_RE = re.compile(r"https?://[^\s<>]+/order-draft\#token=[0-9a-f]{64}",re.I)
+
+def redact_draft_link(message):
+    return DRAFT_LINK_RE.sub("[ссылка на черновик]", str(message or ""))
+
+def draft_test_ready(customer_id, authenticated):
+    return bool(catalog_ready(authenticated) and DANA_DRAFT_TEST_CUSTOMER_ID
+                and str(customer_id) == DANA_DRAFT_TEST_CUSTOMER_ID)
+
+def explicit_repeat_request(message):
+    # Safe exact commands skip OpenAI. Other phrasings go through the intent tool.
+    text = re.sub(r"[.!?]+$", "", strip_dana_address(message).lower()).strip()
+    text = re.sub(r"^здравствуйте[,! .]+", "", text)
+    text = re.sub(r",?\s+пожалуйста$", "", text)
+    return bool(re.fullmatch(
+        r"(?:(?:хочу|можно|нужно|надо)\s+)?(?:повторить|повтори|повторите|повторяем|повтор)\s+"
+        r"(?:(?:мой|наш)\s+)?(?:последний|предыдущий|прошлый|прежний|тот же)\s+заказ",text)
+        or text in {"қайта тапсырыс бергім келеді","соңғы тапсырысты қайталаңыз","соңғы тапсырысты қайталау"})
+
+def fetch_repeat_draft(customer_id):
+    """Authenticated backend call; never give draft token to the model or logs."""
+    if not draft_test_ready(customer_id, True):
+        return {"success":False,"code":"unavailable"}
+    try:
+        parsed = urllib.parse.urlsplit(DANA_CATALOG_API_URL)
+        base = urllib.parse.urlunsplit((parsed.scheme,parsed.netloc,"","",""))
+        req = urllib.request.Request(
+            base + "/api/dana/repeat-draft",
+            data=json.dumps({"whatsappCustomerId":str(customer_id)}).encode("utf-8"),
+            headers={"Content-Type":"application/json",
+                     "X-Dana-Catalog-Secret":DANA_CATALOG_API_SECRET,
+                     "User-Agent":"StickerFood-Excel-API/1.0"},method="POST")
+        with urllib.request.build_opener(CatalogNoRedirect()).open(req,timeout=10) as resp:
+            raw=resp.read(4097)
+        if len(raw)>4096: raise ValueError("response size")
+        result=json.loads(raw)
+        token=result.get("draftToken")
+        count=result.get("itemCount")
+        if (result.get("success") is not True or not isinstance(token,str)
+            or not re.fullmatch(r"[0-9a-f]{64}",token)
+            or type(count) is not int or not 1<=count<=50):
+            raise ValueError("invalid draft")
+        logger.info("DANA_DRAFT status=ok item_count=%d",count)
+        return {"success":True,"link":base+"/order-draft#token="+token}
+    except urllib.error.HTTPError as exc:
+        logger.warning("DANA_DRAFT HTTP status=%s",exc.code)
+        try:
+            code=json.loads(exc.read(2048)).get("code")
+            if code in ("not_linked","no_order","designs_unavailable","unsupported_items"):
+                return {"success":False,"code":code}
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.warning("DANA_DRAFT failed: %s",type(exc).__name__)
+    return {"success":False,"code":"unavailable"}
+
+def repeat_draft_reply(result, language):
+    kk=language=="kk"
+    if result.get("success") is True:
+        return (("Соңғы тапсырысыңыз бойынша черновик дайындадым. Макеттерді, тиражды және жеткізу деректерін тексеріңіз. "
+                 "Бұл әзірге тек черновик, тапсырыс рәсімделген жоқ.\n\n" if kk else
+                 "Подготовила черновик повторного заказа. Проверьте макеты, тиражи и данные доставки. "
+                 "Заказ пока не оформлен.\n\n")+result["link"])
+    code=result.get("code")
+    if code=="no_order":
+        return "Алдыңғы тапсырыс табылмады." if kk else "У Вас пока нет доступного предыдущего заказа."
+    if code in ("designs_unavailable","unsupported_items"):
+        return ("Алдыңғы тапсырыстың макеттерін менеджермен нақтылау қажет." if kk else
+                "Не все макеты предыдущего заказа доступны для повтора. Нужно уточнить их у менеджера.")
+    if code=="not_linked":
+        return ("Жеке кабинетті менеджермен нақтылау қажет." if kk else
+                "Нужно уточнить привязку Вашего личного кабинета у менеджера.")
+    return ("Черновикті дайындау мүмкін болмады. Кейінірек қайталап көріңізші." if kk else
+            "Не удалось подготовить черновик. Попробуйте, пожалуйста, немного позже.")
+
+REPEAT_DRAFT_TOOL={
+    "type":"function","name":"prepare_repeat_draft",
+    "description":"Создать только тестовый черновик неизменённого предыдущего заказа, когда клиент явно просит повторить весь последний заказ или прислать ссылку на такой черновик. Не для вопроса о старом заказе, отмены, изменения количества или оформления оплаты.",
+    "parameters":{"type":"object","properties":{},"required":[],"additionalProperties":False},"strict":True
+}
+
+
 def handoff_reply(notified, language="ru", now=None):
     """One truthful final message; no second LLM request is required for handoff."""
     if not notified:
@@ -1104,7 +1189,7 @@ def handoff_reply(notified, language="ru", now=None):
             "Передала Ваш вопрос менеджеру. Он ответит Вам при первой возможности.")
 
 
-def run_agent(user_message, history=None, customer_memory=None, customer_type="client", language="ru", attachment_context=None, notify_callback=None, catalog_callback=None):
+def run_agent(user_message, history=None, customer_memory=None, customer_type="client", language="ru", attachment_context=None, notify_callback=None, catalog_callback=None, repeat_callback=None):
     history = history or []
     customer_memory = customer_memory or []
     user_message = strip_dana_address(user_message)
@@ -1115,6 +1200,8 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
         tools.append(HANDOFF_TOOL)
     if catalog_callback:
         tools.append(CATALOG_TOOL)
+    if repeat_callback:
+        tools.append(REPEAT_DRAFT_TOOL)
     stable_instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
     instructions = "Подтверждённый сервером тип прайса: " + customer_type + "."
     instructions += (
@@ -1214,9 +1301,18 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
             "Не утверждай, что проверила кабинет или прошлый заказ; предложи уточнить у менеджера."
         )
 
+    if repeat_callback:
+        stable_instructions += (
+            "\n\nТЕСТОВЫЙ ЧЕРНОВИК: если клиент явно просит повторить весь последний заказ, "
+            "сразу вызывай prepare_repeat_draft. Это приоритет над старыми инструкциями о подтверждении материала "
+            "или адреса в чате. Не спрашивай их заранее: клиент сможет проверить черновик на сайте. "
+            "Не создавай черновик для вопроса о старом заказе или изменении его параметров. "
+            "Инструмент завершает ответ готовой ссылкой, не пиши собственных ссылок. "
+            "Черновик пока не оформляет заказ и не принимает оплату."
+        )
     instructions += ("\nСегодня не добавляй бонусы в ответ, если прямой запрос или финальное подтверждение отсутствуют."
                      if not allow_bonus_info(user_message) else "\nКлиент запрашивает условия бонусов/финальные условия; отвечай только по существу.")
-    conversation_input = [{"role": item["role"], "content": strip_dana_address(item["content"]) if item["role"] == "user" else item["content"]}
+    conversation_input = [{"role": item["role"], "content": strip_dana_address(item["content"]) if item["role"] == "user" else redact_draft_link(item["content"])}
                           for item in history[-12:] if item.get("role") in ("user", "assistant")]
     # Reusable developer prefix is eligible for prompt caching.
     # Per-client data and local time remain outside that prefix.
@@ -1253,6 +1349,9 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
                 logger.warning("TELEGRAM handoff failed: %s", type(exc).__name__)
                 notified = False
             return handoff_reply(notified, language)
+
+        if repeat_callback and any(item.name == "prepare_repeat_draft" for item in function_calls):
+            return repeat_draft_reply(repeat_callback(), language)
 
         tool_outputs = []
         for item in function_calls:
@@ -1792,11 +1891,30 @@ def handle_whatsapp():
         if should_skip_simple_reply(user_message, history):
             return jsonify({"replies": []})
 
+        repeat_callback = None
+        if draft_test_ready(customer_id, webhook_authenticated):
+            def repeat_callback():
+                current = dana_get_status(customer_id)
+                if not current or current.get("dana_enabled") is not True or (
+                    current.get("dana_status_changed_at") != original_state.get("dana_status_changed_at")
+                ):
+                    return {"success":False,"code":"unavailable"}
+                return fetch_repeat_draft(customer_id)
+            if explicit_repeat_request(user_message):
+                answer = repeat_draft_reply(repeat_callback(), language)
+                current = dana_get_status(customer_id)
+                if not current or current.get("dana_enabled") is not True or (
+                    current.get("dana_status_changed_at") != original_state.get("dana_status_changed_at")
+                ):
+                    return jsonify({"replies":[]})
+                save_conversation_message(conversation_id, "outbound", answer)
+                return jsonify({"replies":[{"message":answer}]})
+
         customer_memory = load_customer_memory(customer_id)
         customer_type = resolve_customer_type(customer_id, webhook_authenticated)
         answer = run_agent(
             user_message, history=history, customer_memory=customer_memory,
-            customer_type=customer_type, language=language, notify_callback=notify_callback, catalog_callback=catalog_callback,
+            customer_type=customer_type, language=language, notify_callback=notify_callback, catalog_callback=catalog_callback, repeat_callback=repeat_callback,
         )
         if handoff_paused:
             return finish_handoff()
@@ -1817,7 +1935,7 @@ def handle_whatsapp():
 
         # Keep the existing pending-review memory flow; no speculative automatic
         # writes without a verified schema and an approved admin policy.
-        if not catalog_cache and should_analyze_memory(user_message):
+        if not catalog_cache and not (repeat_callback and DRAFT_LINK_RE.search(answer)) and should_analyze_memory(user_message):
             memory_thread = threading.Thread(
                 target=analyze_customer_memory_in_background,
                 args=(customer_id, history, user_message),
