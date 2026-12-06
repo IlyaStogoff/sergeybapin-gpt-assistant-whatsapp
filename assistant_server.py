@@ -26,6 +26,7 @@ app = Flask(__name__)
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.2-sol")
+OPENAI_MEMORY_MODEL = os.getenv("OPENAI_MEMORY_MODEL", "gpt-6-luna")
 
 EXCEL_API_URL = os.getenv("EXCEL_API_URL")
 EXCEL_API_SECRET = os.getenv("EXCEL_API_SECRET")
@@ -93,6 +94,27 @@ CALCULATOR_INSTRUCTIONS = """
 """
 
 client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
+
+def log_ai_usage(response, purpose, model):
+    """Только технические метрики: без переписки и персональных данных."""
+    try:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        details = getattr(usage, "input_tokens_details", None)
+        output_details = getattr(usage, "output_tokens_details", None)
+        logger.info(
+            "DANA_USAGE purpose=%s model=%s input=%s cached=%s output=%s reasoning=%s total=%s",
+            purpose, getattr(response, "model", None) or model,
+            getattr(usage, "input_tokens", 0) or 0,
+            getattr(details, "cached_tokens", 0) or 0,
+            getattr(usage, "output_tokens", 0) or 0,
+            getattr(output_details, "reasoning_tokens", 0) or 0,
+            getattr(usage, "total_tokens", 0) or 0,
+        )
+    except Exception:
+        logger.warning("DANA_USAGE metrics unavailable")
+
 
 # --------------------------------------------------
 # SUPABASE DATABASE
@@ -341,8 +363,7 @@ def suggest_customer_memories(customer_id, history, current_message, db_client=N
     transcript = ("КОНТЕКСТ (не источник новых фактов):\n" + "\n".join(user_messages[:-1]) +
                   "\nТЕКУЩЕЕ СООБЩЕНИЕ КЛИЕНТА:\n" + current_message)
 
-    extraction = ai_client.responses.create(
-        model=OPENAI_MODEL,
+    extraction_args = dict(
         instructions=(
             "Ты извлекаешь долговременные сведения о клиенте компании по печати наклеек. "
             "Верни только валидный JSON без Markdown в формате "
@@ -369,6 +390,23 @@ def suggest_customer_memories(customer_id, history, current_message, db_client=N
         input=transcript,
         max_output_tokens=350
     )
+
+
+    memory_model = OPENAI_MEMORY_MODEL or OPENAI_MODEL
+    try:
+        extraction = ai_client.responses.create(model=memory_model, **extraction_args)
+    except OpenAIError as exc:
+        # Some API projects may not yet have access to Luna.
+        # Only retry with the proven main model for a missing/unavailable model.
+        if memory_model == OPENAI_MODEL or (
+            getattr(exc, "status_code", None) != 404
+            and getattr(exc, "code", None) != "model_not_found"
+        ):
+            raise
+        logger.warning("Memory model unavailable; fallback to main model")
+        memory_model = OPENAI_MODEL
+        extraction = ai_client.responses.create(model=memory_model, **extraction_args)
+    log_ai_usage(extraction, "memory", memory_model)
 
     raw = (extraction.output_text or "").strip()
     if not raw:
@@ -794,8 +832,8 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
     user_message = strip_dana_address(user_message)
     quotes = {}
 
-    instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
-    instructions += "\nПодтверждённый сервером тип прайса: " + customer_type + "."
+    stable_instructions = AGENT_INSTRUCTIONS + "\n\n" + CALCULATOR_INSTRUCTIONS
+    instructions = "Подтверждённый сервером тип прайса: " + customer_type + "."
     local_now = datetime.now(ZoneInfo("Asia/Almaty"))
     instructions += "\nМестная дата и время Казахстана: " + local_now.strftime("%Y-%m-%d %H:%M") + "."
     if any(item.get("role") == "assistant" and local_message_day(item) == local_now.date()
@@ -828,14 +866,14 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
     if business_rules:
         business_lines = []
 
-        for rule in business_rules:
+        for rule in sorted(business_rules, key=lambda row: str(row.get("rule_key") or "")):
             business_lines.append(
                 f"Название: {rule.get('description')}\n"
                 f"Ключ: {rule.get('rule_key')}\n"
-                f"Содержание: {json.dumps(rule.get('rule_value'), ensure_ascii=False)}"
+                f"Содержание: {json.dumps(rule.get('rule_value'), ensure_ascii=False, sort_keys=True, separators=(',', ':'))}"
             )
 
-        instructions += (
+        stable_instructions += (
             "\n\nАКТУАЛЬНЫЕ ЗНАНИЯ И ПРАВИЛА КОМПАНИИ:\n"
             "Используй эту информацию при ответах клиентам. "
             "Не противоречь сохранённым правилам. "
@@ -847,6 +885,9 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
                      if not allow_bonus_info(user_message) else "\nКлиент запрашивает условия бонусов/финальные условия; отвечай только по существу.")
     conversation_input = [{"role": item["role"], "content": strip_dana_address(item["content"]) if item["role"] == "user" else item["content"]}
                           for item in history[-12:] if item.get("role") in ("user", "assistant")]
+    # Reusable developer prefix is eligible for prompt caching.
+    # Per-client data and local time remain outside that prefix.
+    conversation_input.insert(0, {"role": "developer", "content": stable_instructions})
     conversation_input.append({"role": "user", "content": user_message})
 
     response = client.responses.create(
@@ -856,6 +897,7 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
         tools=TOOLS,
         max_output_tokens=700
     )
+    log_ai_usage(response, "reply", OPENAI_MODEL)
 
     for _ in range(3):
         function_calls = [
@@ -905,6 +947,7 @@ def run_agent(user_message, history=None, customer_memory=None, customer_type="c
             tools=TOOLS,
             max_output_tokens=700
         )
+        log_ai_usage(response, "price_followup", OPENAI_MODEL)
 
     return render_agent_answer(response.output_text, quotes, history, user_message)
 
@@ -1191,6 +1234,18 @@ def should_analyze_memory(message):
     }:
         return False
     if not re.search(r"[а-яёәғқңөұүһіa-z]", text, re.I):
+        return False
+    # Clearly one-off price questions are not personal memory facts.
+    # Avoid skipping mixed sentences or statements with durable preferences.
+    normalized = strip_dana_address(text).strip().lower()
+    if (re.fullmatch(
+        r"(?:сколько (?:стоит|стоят|будет стоить|обойд[её]тся)|"
+        r"какая (?:цена|стоимость)|поч[её]м)\s+"
+        r"(?:наклейки|наклеек|наклейка|печать наклеек|тираж)"
+        r"(?:\s+[0-9хx×,.смштмм ]+)?[?!.]?", normalized
+    ) or re.fullmatch(
+        r"(?:бағасы қанша|қанша тұрады|қанша болады)[?!.]?", normalized
+    )):
         return False
     # Skip pure one-time calculator parameters; short facts like Алматы still pass.
     if re.fullmatch(r"[\d.,\sхx×]+(?:см|мм|шт|тг)?[.!]?", text, re.I):
