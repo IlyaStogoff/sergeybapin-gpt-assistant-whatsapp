@@ -1041,7 +1041,12 @@ def fetch_customer_catalog(customer_id, action):
         req = urllib.request.Request(
             DANA_CATALOG_API_URL,
             data=json.dumps({"whatsappCustomerId": customer_id, "action": action}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Dana-Catalog-Secret": DANA_CATALOG_API_SECRET},
+            headers={
+                "Content-Type": "application/json",
+                "X-Dana-Catalog-Secret": DANA_CATALOG_API_SECRET,
+                # Same service identity as the existing working Excel API on this host.
+                "User-Agent": "StickerFood-Excel-API/1.0",
+            },
             method="POST")
         opener = urllib.request.build_opener(CatalogNoRedirect())
         with opener.open(req, timeout=8) as resp:
@@ -1067,7 +1072,12 @@ def fetch_customer_catalog(customer_id, action):
         logger.info("DANA_CATALOG action=%s status=ok", action)
         return result
     except urllib.error.HTTPError as exc:
-        logger.warning("DANA_CATALOG HTTP status=%s", exc.code)
+        # Log only safe response metadata, never the secret or order body.
+        headers = exc.headers or {}
+        ray = re.sub(r"[^a-zA-Z0-9-]", "", str(headers.get("CF-Ray", "")))[:64]
+        mitigated = str(headers.get("cf-mitigated", "")).lower() == "challenge"
+        logger.warning("DANA_CATALOG HTTP status=%s cf_ray=%s cf_challenge=%s",
+                       exc.code, ray or "-", mitigated)
     except Exception as exc:
         logger.warning("DANA_CATALOG request failed: %s", type(exc).__name__)
     return {"success": False, "code": "unavailable"}
