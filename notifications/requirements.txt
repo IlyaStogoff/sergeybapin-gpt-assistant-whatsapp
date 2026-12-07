@@ -1,0 +1,2 @@
+# For hosted PostgreSQL only; local demo uses Python standard library.
+psycopg[binary]>=3.2,<4
