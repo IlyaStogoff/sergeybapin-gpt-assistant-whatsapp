@@ -1788,6 +1788,9 @@ def handle_whatsapp():
     try:
         customer_id = get_or_create_customer(query)
         conversation_id = get_or_create_conversation(customer_id)
+        # Merge confirmed Tasker notification context before loading the dialogue.
+        if sync_customer_notifications is not None:
+            sync_customer_notifications(customer_id, conversation_id, redact_draft_link)
         # Keep the incoming conversation record even while the assistant is paused.
         original_state = dana_get_status(customer_id)
         if not original_state or original_state.get("dana_enabled") is not True:
@@ -1977,6 +1980,16 @@ def handle_whatsapp():
 # --------------------------------------------------
 # APPLICATION START
 # --------------------------------------------------
+
+# Optional isolated admin panel; Dana remains available if the module is absent.
+sync_customer_notifications = None
+try:
+    from notifications.integration import register_notifications, sync_customer_notifications
+    register_notifications(app)
+except Exception as exc:
+    logger.warning("Notification panel not mounted: %s", type(exc).__name__)
+    sync_customer_notifications = None
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
